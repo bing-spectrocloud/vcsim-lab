@@ -2,7 +2,7 @@
 
 Build varied vCenter inventories in [vcsim](https://github.com/vmware/govmomi)
 (the govmomi vSphere simulator) with plain Python + pyVmomi — the
-`default` environment has 31 VMs spanning Windows, Linux, BSD and
+`default` environment has 32 VMs spanning Windows, Linux, BSD and
 Solaris, BIOS and EFI, NVMe/PVSCSI/LSI storage, standard / distributed /
 NSX networks, TPM, Secure Boot, 3D video, NVIDIA and AMD GPUs
 (passthrough, dynamic and vGPU), three VM templates, two virtual
@@ -17,11 +17,11 @@ per directory under `environments/`, each with its own vcsim process,
 lab and storage model — the endpoints stay the same, and you switch
 which environment they serve.
 
-Validated end to end against govmomi **v0.56.2** on 2026-11-16:
-full build 31 VMs / 111 steps / 0 failed, verify 0 failures
-(5 Secure Boot warnings + 27 tools-status warnings — both vcsim
+Validated end to end against govmomi **v0.56.2** on 2026-11-24:
+full build 32 VMs / 114 steps / 0 failed, verify 0 failures
+(5 Secure Boot warnings + 28 tools-status warnings — both vcsim
 limitations, see below), and a save/load round-trip that restores
-all 31 VMs including all 16 snapshots.
+all 32 VMs including all 16 snapshots.
 
 ## Quickstart
 
@@ -59,9 +59,9 @@ for several) or `docker compose down`.
 
 ```
 environments/            one vCenter simulation per directory
-  default/               the full lab (31 VMs, port 8989)
+  default/               the full lab (32 VMs, port 8989)
     env.yaml             name, description, vcsim port, inventory flags
-    vms.yaml             the lab: 31 VMs, folders, pools, vApps, networks (single source of truth)
+    vms.yaml             the lab: 32 VMs, folders, pools, vApps, networks (single source of truth)
     storage.yaml         host storage model: arrays, LUNs, fabric HBAs, LUN -> datastore
   dev/                   small 3-VM environment (port 8990) — template for new environments
     env.yaml / vms.yaml / storage.yaml
@@ -143,6 +143,7 @@ host, 2 datastores) with 3 VMs — see "Multiple environments".
 | solaris11-db | Oracle Solaris 11 | 2 / 4 GB | BIOS, vmx-19 | LSI SAS 80G + 200G thin | VM Network e1000 | 1 snapshot (`baseline`), toolsOk declared |
 | centos8-legacy | CentOS 8 | 2 / 2 GB | BIOS, vmx-19 | LSI Logic 60G thick lazy + 100G thin | VM Network e1000 | boot disk > network; data disk independent-nonpersistent |
 | ubuntu-k8s-node | Ubuntu | 4 / 8 GB | BIOS, hot-add | NVMe 100G + 100G thin | DVPG0 + DVPG1 | boot disk > network |
+| ubuntu-sriov-dpdk | Ubuntu | 4 / 8 GB | EFI | NVMe 100G + 200G thin | DVPG0 + DVPG1 SR-IOV | DPDK/NFV, dual SR-IOV virtual functions |
 | ubuntu-nvidia-a100-pt | Ubuntu | 16 / 64 GB | EFI | NVMe 500G thin | DVPG0 vmxnet3 | GPU passthrough, NVIDIA A100 80GB |
 | ubuntu-nvidia-h100-vgpu | Ubuntu | 8 / 32 GB | EFI | NVMe 200G thin | DVPG0 vmxnet3 | vGPU `nvidia_h100-80c` |
 | rhel9-amd-mi210-pt | RHEL 9 | 16 / 64 GB | EFI | NVMe 500G thin | DVPG0 + NSX opaque | GPU passthrough, AMD MI210 |
@@ -214,7 +215,7 @@ container itself is created with `ResourcePool.CreateVApp` (a
 
 ### Firmware and disks
 
-The firmware mix is deliberately balanced: **11 BIOS / 12 EFI**. The
+The firmware mix is deliberately balanced: **16 BIOS / 16 EFI**. The
 BIOS side is the legacy and FreeBSD half of the lab (Debian, CentOS,
 FreeBSD, Solaris, both appliances, the database host, the k8s worker,
 two of the three templates, and the Windows Server 2019 file server);
@@ -223,7 +224,7 @@ rejects TPM or Secure Boot on a BIOS VM — and for the Windows 11 VMs.
 The templates span both firmwares (Windows Server 2022 on EFI, Ubuntu
 and RHEL on BIOS), so cloning covers both boot modes.
 
-**14 of the 23 VMs have 2+ disks** (43 disks in total), spread across
+**16 of the 32 VMs have 2+ disks** (55 disks in total), spread across
 NVMe, PVSCSI, LSI SAS and LSI Logic controllers, thin and thick
 provisioning, and — for the multi-datastore VMs — the builder's
 cross-datastore directory pre-creation (see below).
@@ -244,11 +245,13 @@ full disk tuple (size, datastore, thin, disk_mode, backing, shared,
 rdm_compatibility) per VM.
 
 **SR-IOV NICs** are the same idea for networking: `sriov: true` on a
-NIC builds a `VirtualSriovEthernetCard` instead of an emulated card
-(`opnsense-fw`'s WAN NIC). vcsim accepts an empty SriovBackingInfo
-and serves the card back as SR-IOV; a real vCenter would need a
-physical function to bind it to. `verify.py` compares NIC device
-types (emulated class or SR-IOV) per VM.
+NIC builds a `VirtualSriovEthernetCard` instead of an emulated card —
+one on `opnsense-fw`'s WAN NIC, and two on the dedicated DPDK VM
+`ubuntu-sriov-dpdk` (one virtual function per distributed portgroup,
+DVPG0 + DVPG1, no emulated NIC at all). vcsim accepts an empty
+SriovBackingInfo and serves the card back as SR-IOV; a real vCenter
+would need a physical function to bind it to. `verify.py` compares NIC
+device types (emulated class or SR-IOV) per VM.
 
 **Basic vs. dynamic disks** is the Windows Disk Management distinction,
 and it is declared in the model, not enforced by vSphere: there is no
@@ -328,15 +331,20 @@ folder-subtree matching has a real hierarchy to work against:
 
 ```
 lab/                      freebsd13-nas
-├── Prod/                 win11-secure, win2019-fileserver, ubuntu-k8s-node
-│   ├── Web/              debian12-web, sles15-sap
-│   ├── DB/               win2022-sql, rhel9-db, solaris11-db
-│   └── VDI/              win10-vdi, win11-amd-mxgpu, ubuntu-vgpu-vdi
-├── Lab/
+├── Prod/                 win11-secure, win2019-fileserver,
+│                         ubuntu-k8s-node, ubuntu-sriov-dpdk
+│   ├── Web/              debian12-web, photon-container,
+│                         sles15-sap, clean-rhel9
+│   ├── DB/               win2022-sql, rhel9-db, solaris11-db,
+│                         sap-hana-production-database-server-primary-001-eu-central-instance
+│   └── VDI/              win10-vdi, win10-legacy-desk,
+│                         win11-amd-mxgpu, ubuntu-vgpu-vdi
+├── Lab/                  kvm-nested-host
 │   ├── GPU/              ubuntu-gpu-llm, rhel9-ai-train,
 │                         ubuntu-nvidia-a100-pt, ubuntu-nvidia-h100-vgpu,
 │                         rhel9-amd-mi210-pt
-│   └── Legacy/           centos8-legacy
+│   └── Legacy/           win2008r2-legacy, winxp64-legacy,
+│                         Win2019_FileServer, centos8-legacy
 ├── Templates/            win2022-template, ubuntu-2404-template, rhel9-template
 └── Appliances/           opnsense-fw, truenas-storage
 ```
@@ -390,12 +398,12 @@ that — and the power-state step restores the target state afterwards).
 The build report records each VM's assigned values (`assigned: cbt=…
 power=… fast_boot=… tools=… disk_enable_uuid=…`), and `verify.py`
 checks the live lab against the same resolution. With seed 42 the lab
-lands at 10 poweredOn / 6 suspended / 7 poweredOff, CBT on 10/23,
-fast-boot 9/23, disk.EnableUUID on 12/23, and all four tools statuses
-declared — five VMs declare `toolsOk` explicitly
+lands at 12 poweredOn / 8 suspended / 12 poweredOff, CBT on 14/32,
+fast-boot 12/32, disk.EnableUUID on 19/32, and all four tools statuses
+declared — six VMs declare `toolsOk` explicitly
 (`win2022-sql`, `debian12-web`, `solaris11-db`, `ubuntu-k8s-node`,
-`truenas-storage`: Windows, Debian, Solaris, Ubuntu and FreeBSD), and
-two more draw it from the seed.
+`truenas-storage`, `clean-rhel9`: Windows, Debian, Solaris, Ubuntu,
+FreeBSD and RHEL), and four more draw it from the seed.
 
 What vcsim serves vs. what is declared-only (probed live against
 v0.56.2):
@@ -405,7 +413,7 @@ v0.56.2):
 | CBT | `ConfigSpec.changeTrackingEnabled` | Yes — accepted in create + reconfig specs, reads back | Set in the create spec; reconciled on re-runs; **core** verify check |
 | Power state | `runtime.powerState` | Yes — PowerOn, PowerOff and `SuspendVM_Task` all work; suspended reads back as `suspended` | Enforced after create (suspend = power on, then suspend); **core** verify check |
 | Fast boot | `bootOptions.bootDelay` | Yes — stored and served back | **There is no native vSphere VM "fast boot" setting** (the only quick-boot fields are host-level ESXi Quick Boot). The lab represents it as `bootDelay = 0` (boot immediately) vs. the standard 3000 ms; **core** verify check |
-| Tools status | `GuestInfo.toolsStatus` | No — always `toolsNotInstalled` / `guestToolsNotRunning`, in every power state; no setter API exists | Declared only. Five VMs declare `toolsOk` explicitly (Windows, Debian, Solaris, Ubuntu, FreeBSD) and the live value is still `toolsNotInstalled` for all 23 — the query tool shows live + declared and flags mismatches; **best-effort** verify warning |
+| Tools status | `GuestInfo.toolsStatus` | No — always `toolsNotInstalled` / `guestToolsNotRunning`, in every power state; no setter API exists | Declared only. Six VMs declare `toolsOk` explicitly (Windows, Debian, Solaris, Ubuntu, FreeBSD, RHEL) and the live value is still `toolsNotInstalled` for all 32 — the query tool shows live + declared and flags mismatches; **best-effort** verify warning |
 | disk.EnableUUID | `extraConfig` key `disk.EnableUUID` | Yes — stamped at create time, served back intact | Stamped on every VM as explicit TRUE/FALSE (the vSphere default is FALSE); **core** verify check. Skipped for VMs built before the feature (no key) |
 
 Templates are exempt from power-state assignment (they always stay
@@ -864,7 +872,7 @@ created. One gap: every tree node's `state` reads back `poweredOff`
 regardless of the VM's power state when the snapshot was taken, so the
 query tool reports the field but verify never checks it. Snapshots also
 survive a `govc object.save` / `-load` round-trip (all 16 restored with
-the 23 VMs).
+the 32 VMs).
 
 **vAppConfig is fully served.** `vAppConfig` on a VM (`VmConfigSpec`
 with `ProductSpec`/`PropertySpec` entries, operation `add`) is accepted

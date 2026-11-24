@@ -71,6 +71,7 @@ EXPECTED_VM_FOLDERS = {
     "centos8-legacy": "lab/Lab/Legacy",
     "kvm-nested-host": "lab/Lab",
     "ubuntu-k8s-node": "lab/Prod",
+    "ubuntu-sriov-dpdk": "lab/Prod",
     "ubuntu-nvidia-a100-pt": "lab/Lab/GPU",
     "ubuntu-nvidia-h100-vgpu": "lab/Lab/GPU",
     "rhel9-amd-mi210-pt": "lab/Lab/GPU",
@@ -295,7 +296,7 @@ class TestLabFolderMatrix(unittest.TestCase):
             counts,
             {
                 "lab": 1,
-                "lab/Prod": 3,
+                "lab/Prod": 4,
                 "lab/Prod/Web": 4,
                 "lab/Prod/DB": 4,
                 "lab/Prod/VDI": 4,
@@ -317,7 +318,7 @@ class TestLabFolderMatrix(unittest.TestCase):
         by_folder: dict[str, list[str]] = {}
         for vm in lab.vms:
             by_folder.setdefault(vm.folder, []).append(vm.name)
-        self.assertEqual(len(by_folder["lab/Prod"]), 3)
+        self.assertEqual(len(by_folder["lab/Prod"]), 4)
         self.assertEqual(by_folder["lab"], ["freebsd13-nas"])
 
     def test_subtree_membership(self):
@@ -340,6 +341,7 @@ class TestLabFolderMatrix(unittest.TestCase):
                 "sles15-sap",
                 "solaris11-db",
                 "ubuntu-k8s-node",
+                "ubuntu-sriov-dpdk",
                 "ubuntu-vgpu-vdi",
                 "win10-legacy-desk",
                 "win10-vdi",

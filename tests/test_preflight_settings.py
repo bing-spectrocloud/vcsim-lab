@@ -515,7 +515,8 @@ class TestLabMatrix(unittest.TestCase):
         self.assertIs(by_name["win2022-sql"].disk_enable_uuid, True)
         self.assertIs(by_name["rhel9-db"].disk_enable_uuid, True)
         # One RDM disk, one shared disk, one independent-nonpersistent
-        # disk, one SR-IOV NIC — each on the VM the matrix assigns it to.
+        # disk, three SR-IOV NICs on two VMs — each on the VM the
+        # matrix assigns it to.
         rdm = [
             (v.name, d) for v in lab.vms for d in v.disks if d.backing == "rdm"
         ]
@@ -535,9 +536,25 @@ class TestLabMatrix(unittest.TestCase):
         sriov = [
             (v.name, n) for v in lab.vms for n in v.nics if n.sriov
         ]
-        self.assertEqual([n for n, _ in sriov], ["opnsense-fw"])
-        # 53 disks (was 52 — the clean-room VM adds one 40 GB disk).
-        self.assertEqual(sum(len(v.disks) for v in lab.vms), 53)
+        # One entry per SR-IOV NIC, in lab order: the DPDK VM has two,
+        # opnsense-fw one.
+        self.assertEqual(
+            [n for n, _ in sriov],
+            ["ubuntu-sriov-dpdk", "ubuntu-sriov-dpdk", "opnsense-fw"],
+        )
+        # 55 disks (was 53 — the SR-IOV DPDK VM adds two disks).
+        self.assertEqual(sum(len(v.disks) for v in lab.vms), 55)
+
+    def test_sriov_dpdk_vm_has_two_sriov_nics(self):
+        # The dedicated SR-IOV VM: exactly two virtual functions, one
+        # per distributed portgroup, and no emulated NIC at all.
+        lab = config.load_lab(LAB)
+        vm = {v.name: v for v in lab.vms}["ubuntu-sriov-dpdk"]
+        self.assertEqual(len(vm.nics), 2)
+        self.assertTrue(all(n.sriov for n in vm.nics))
+        self.assertEqual([n.network for n in vm.nics], ["prod", "backup"])
+        self.assertEqual(vm.folder, "lab/Prod")
+        self.assertFalse(vm.template)
 
     def test_dev_lab_loads_with_enable_uuid(self):
         lab = config.load_lab(DEV_LAB)

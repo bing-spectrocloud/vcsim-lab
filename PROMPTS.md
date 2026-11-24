@@ -774,3 +774,26 @@ pre-entry-20 build. The CI/CD pipeline (push to main -> build
 -> Docker Hub -> Render deploy hook) is live end to end; the
 earlier "first run failed at the Render step" caveat no longer
 applies.
+
+## 27. New VM with dual SR-IOV NICs: ubuntu-sriov-dpdk (2026-11-24)
+
+Prompt: "add VM with SO-IOV Nics" (typo for SR-IOV).
+
+No new feature work was needed: per-NIC `sriov: true` already
+builds a VirtualSriovEthernetCard (entry 20). The new VM is
+`ubuntu-sriov-dpdk`, an Ubuntu 24.04 DPDK/NFV packet-processing
+VM in lab/Prod: 4 vCPU / 8 GB, EFI, poweredOn, two SR-IOV
+virtual functions (one on DVPG0, one on DVPG1) and no emulated
+NIC, so it is unambiguously the lab's SR-IOV VM. EFI balances
+the lab to 16 BIOS / 16 EFI. The lab is now 32 VMs / 55 disks
+(16 multi-disk); the SR-IOV list is opnsense-fw (1 NIC) plus
+ubuntu-sriov-dpdk (2 NICs). Tests: 319 passed (1 new, pinning
+the two SR-IOV NICs; VM/disk counts and the folder/snapshot
+distributions updated). README counts refreshed (several spots
+were still stale at 23 VMs) and the nested-folders tree brought
+up to date. Live-validated: fresh build 32 VMs / 114 steps /
+0 failed, verify 0 failures (5 Secure Boot + 28 tools-status
+warnings, both vcsim limits); the API serves both NICs as
+VirtualSriovEthernetCard with sriov true. Saved model re-saved
+(448 files, 95 duplicates removed) and the restart round-trip
+verified (32 VMs, 0 failures).

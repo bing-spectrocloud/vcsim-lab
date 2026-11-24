@@ -746,6 +746,32 @@ vms:
       - { name: baseline, description: "Node joined to the cluster" }
       - { name: pre-upgrade, description: "Before the Kubernetes minor-version upgrade" }
 
+  - name: ubuntu-sriov-dpdk
+    annotation: "Ubuntu DPDK/NFV packet-processing VM, dual SR-IOV virtual functions (DVPG0 + DVPG1) — the lab's dedicated SR-IOV VM (opnsense-fw has one SR-IOV NIC; this one has two)"
+    guest_id: ubuntu64Guest
+    os_label: "Ubuntu Linux 24.04 (64-bit)"
+    cpus: 4
+    cores_per_socket: 2
+    memory_mb: 8192
+    hardware_version: vmx-20
+    firmware: efi
+    secure_boot: false
+    tpm: false
+    folder: lab/Prod
+    resource_pool: lab-general
+    power_state: poweredOn
+    cbt: false
+    fast_boot: random
+    tools_status: random
+    disks:
+      - { size_gb: 100, controller: nvme, datastore: LocalDS_0, thin: true }
+      - { size_gb: 200, controller: nvme, datastore: LocalDS_1, thin: true }
+    nics:
+      - { network: prod, sriov: true }     # data-plane VF 0 (DVPG0)
+      - { network: backup, sriov: true }   # data-plane VF 1 (DVPG1)
+    cdrom: null
+    boot_order: [disk]
+
   # ---- GPU: NVIDIA / AMD vendors ---------------------------------------
   - name: ubuntu-nvidia-a100-pt
     annotation: "Ubuntu AI node, NVIDIA A100 80GB PCI passthrough"
