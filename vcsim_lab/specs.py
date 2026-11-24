@@ -14,7 +14,13 @@ from dataclasses import dataclass, field
 from pyVmomi import vim
 
 from . import devices
-from .config import VmSpec, disk_layout_extra_config
+from .config import (
+    CONSOLIDATION_NEEDED_EXTRA_CONFIG_KEY,
+    INITRAMFS_VIRTIO_EXTRA_CONFIG_KEY,
+    VmSpec,
+    disk_layout_extra_config,
+    nic_ip_mode_extra_config_key,
+)
 
 
 @dataclass
@@ -148,6 +154,12 @@ def build_create_spec(
     create spec and serves it back. `disk_enable_uuid` stamps the
     disk.EnableUUID extraConfig key (TRUE/FALSE, always stamped so the
     live value is unambiguous — the vSphere default is FALSE).
+    CPU/memory reservations go in the create spec too (live state —
+    vcsim serves both back). Declared-only guest facts are stamped
+    into extraConfig so preflight can read them live: initramfs virtio
+    state (lab.initramfsVirtio, only when set), snapshot-consolidation
+    need (lab.consolidationNeeded, always TRUE/FALSE) and per-NIC IP
+    modes (lab.nic<N>.ipMode, only when set).
     """
     device_change: list[vim.vm.device.VirtualDeviceSpec] = []
 
@@ -227,9 +239,29 @@ def build_create_spec(
     if spec.vapp is not None:
         # vcsim accepts vAppConfig on CreateVM and serves it back intact.
         config.vAppConfig = devices.build_vapp_config(spec.vapp)
+    # CPU / memory reservations are live settings (vcsim serves them
+    # back). A CPU reservation is expandable (the vSphere default); an
+    # explicit memory reservation is expandable too — only the GPU
+    # rule below locks memory (expandableReservation=False).
+    if spec.cpu_reservation_mhz is not None:
+        config.cpuAllocation = vim.ResourceAllocationInfo(
+            reservation=spec.cpu_reservation_mhz,
+            expandableReservation=True,
+            limit=-1,
+            shares=vim.SharesInfo(level=vim.SharesInfo.Level.normal),
+        )
+    if spec.memory_reservation_mb is not None:
+        config.memoryAllocation = vim.ResourceAllocationInfo(
+            reservation=spec.memory_reservation_mb,
+            expandableReservation=True,
+            limit=-1,
+            shares=vim.SharesInfo(level=vim.SharesInfo.Level.normal),
+        )
     if spec.gpu and spec.gpu.mode in ("passthrough", "dynamic"):
         # DirectPath I/O needs full memory reservation and 64-bit MMIO
-        # sized to the GPU framebuffer (Broadcom KB 334594).
+        # sized to the GPU framebuffer (Broadcom KB 334594). This
+        # overrides any explicit memory reservation — the loader
+        # rejects declaring both, so the two never conflict.
         config.memoryAllocation = vim.ResourceAllocationInfo(
             reservation=spec.memory_mb,
             expandableReservation=False,
@@ -244,6 +276,27 @@ def build_create_spec(
     layout = disk_layout_extra_config(spec)
     if layout is not None:
         extra.setdefault("lab.diskLayout", layout)
+    # Declared-only migration facts, stamped so preflight can read
+    # them live via vCenter (vcsim serves extraConfig back intact).
+    # initramfs virtio: only when set (None = never inventoried).
+    if spec.initramfs_virtio is not None:
+        extra.setdefault(
+            INITRAMFS_VIRTIO_EXTRA_CONFIG_KEY,
+            "TRUE" if spec.initramfs_virtio else "FALSE",
+        )
+    # Consolidation need: always stamped (explicit TRUE/FALSE), like
+    # disk.EnableUUID — vCenter's own runtime.consolidationNeeded is
+    # always False under vcsim, so the declared value must be
+    # unambiguous.
+    extra.setdefault(
+        CONSOLIDATION_NEEDED_EXTRA_CONFIG_KEY,
+        "TRUE" if spec.consolidation_needed else "FALSE",
+    )
+    # Per-NIC IP modes: one key per NIC that declares one (0-based
+    # index, matching "Network adapter N": adapter 1 is nic0).
+    for i, nic in enumerate(spec.nics):
+        if nic.ip_mode is not None:
+            extra.setdefault(nic_ip_mode_extra_config_key(i), nic.ip_mode)
     if extra:
         config.extraConfig = [vim.option.OptionValue(key=k, value=v) for k, v in sorted(extra.items())]
 

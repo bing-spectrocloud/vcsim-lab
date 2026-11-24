@@ -284,11 +284,11 @@ class TestSpecBuilding(unittest.TestCase):
 class TestLabMatrix(unittest.TestCase):
     def test_lab_counts(self):
         lab = config.load_lab(LAB)
-        self.assertEqual(len(lab.vms), 32)
+        self.assertEqual(len(lab.vms), 34)
 
     def test_firmware_mix_is_balanced(self):
         # A future edit must not silently unbalance the mix: both
-        # firmwares well represented (16 BIOS / 16 EFI at last count).
+        # firmwares well represented (17 BIOS / 17 EFI at last count).
         lab = config.load_lab(LAB)
         bios = [v for v in lab.vms if v.firmware == "bios"]
         efi = [v for v in lab.vms if v.firmware == "efi"]

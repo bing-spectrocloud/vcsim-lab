@@ -24,8 +24,15 @@ import yaml
 # Constants
 # ---------------------------------------------------------------------------
 
-CONTROLLER_TYPES = ("nvme", "pvscsi", "lsi-sas", "lsi-logic", "ahci")
+CONTROLLER_TYPES = ("nvme", "pvscsi", "lsi-sas", "lsi-logic", "ahci", "ide", "buslogic")
 NIC_TYPES = ("vmxnet3", "e1000", "e1000e")
+# Per-NIC guest IP configuration (declared-only: vSphere has no API
+# property for how the guest configures its address — it lives in the
+# guest OS). Stamped into extraConfig per NIC (lab.nic<N>.ipMode) so
+# preflight can read it live. Static-IP VMs are the migration risk:
+# a static address configured against the old NIC name breaks when
+# the NIC name changes (KubeVirt renames NICs).
+IP_MODES = ("static", "dhcp")
 GPU_MODES = ("passthrough", "dynamic", "vgpu")
 # Legacy devices a VM can carry via `extra_devices:` — the devices
 # preflight's unsupported-devices check warns about (KubeVirt has no
@@ -194,6 +201,18 @@ class NicSpec:
     # SR-IOV card with an empty SriovBackingInfo; a real vCenter needs
     # a physical function to bind it to (see devices.build_nic).
     sriov: bool = False
+    # Guest IP configuration: "static" | "dhcp" | None (unset — the
+    # guest's IP setup is unknown / not applicable, e.g. a template or
+    # a data-plane VF). Declared-only (see IP_MODES); stamped into
+    # extraConfig as lab.nic<N>.ipMode.
+    ip_mode: str | None = None
+    # A manually assigned MAC address ("00:50:56:xx:xx:xx", validated
+    # to vCenter's manual range). Unlike ip_mode this is LIVE state:
+    # the builder sets addressType="manual" + macAddress and vcsim
+    # serves both back (verified live, govmomi v0.56.2). None means
+    # vCenter generates the MAC (addressType="generated"). Rejected on
+    # SR-IOV NICs (a VF's MAC is managed by the physical function).
+    mac: str | None = None
 
 
 @dataclass
@@ -312,6 +331,32 @@ class VmSpec:
     # into extraConfig at create time; preflight checks it because
     # guest software may reference disks by UUID.
     disk_enable_uuid: bool | str = RANDOM
+    # initramfs_virtio: whether the guest initramfs carries the virtio
+    # modules (virtio_blk / virtio_scsi / virtio_net) the VM needs to
+    # boot from a virtio disk and NIC after migration. Guest state that
+    # vCenter cannot know, so declared-only: stamped into extraConfig
+    # (lab.initramfsVirtio) so preflight can read it live. Linux-only
+    # (validated); None means unset (non-Linux VMs, or a Linux VM
+    # whose initramfs was never inventoried).
+    initramfs_virtio: bool | None = None
+    # consolidation_needed: whether the VM's snapshots need
+    # consolidation (snapshot files the VM no longer references).
+    # vCenter computes runtime.consolidationNeeded itself and vcsim
+    # always reports False with no way to set it, so this is
+    # declared-only: stamped into extraConfig (lab.consolidationNeeded,
+    # always — TRUE/FALSE, like disk.EnableUUID). Warm migration needs
+    # consolidation done first, so the lab carries true cases on VMs
+    # with snapshots.
+    consolidation_needed: bool = False
+    # CPU / memory reservations (ResourceAllocationInfo.reservation in
+    # the create spec; live state — vcsim serves both back). None means
+    # no reservation (0, the vSphere default). memory_reservation_mb
+    # must not exceed memory_mb, and is rejected on passthrough/dynamic
+    # GPU VMs: those already get a full memory reservation (memory
+    # locked to max, Broadcom KB 334594) from the GPU rule, so an
+    # explicit value would be contradictory.
+    cpu_reservation_mhz: int | None = None
+    memory_reservation_mb: int | None = None
     cpu_hot_add: bool = False
     memory_hot_add: bool = False
     # Nested virtualization (nestedHVEnabled in the create spec).
@@ -681,6 +726,57 @@ def is_windows_guest(guest_id: str) -> bool:
     return guest_id.startswith("windows")
 
 
+# Guest ID prefixes for Linux guests (Ubuntu, Debian, RHEL, CentOS,
+# SLES, Photon, other Linux). FreeBSD/Solaris/Windows are not Linux,
+# and otherGuest(64) is unknown — initramfs_virtio is rejected on all
+# of those (the initramfs is a Linux concept).
+_LINUX_GUEST_PREFIXES = ("ubuntu", "debian", "rhel", "centos", "sles",
+                         "vmwarePhoton", "otherLinux")
+
+
+def is_linux_guest(guest_id: str) -> bool:
+    """True for Linux guest OS identifiers. Gates initramfs_virtio:
+    only a Linux guest has an initramfs with virtio modules in it."""
+    return guest_id.startswith(_LINUX_GUEST_PREFIXES)
+
+
+# Manual MAC addresses: vCenter only allows the range
+# 00:50:56:00:00:00–00:50:56:3F:FF:FF for manually assigned MACs
+# (the first three octets are VMware's OUI, the fourth is capped at
+# 0x3F). The loader validates both the shape and the range.
+_MAC_RE = re.compile(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
+
+
+def validate_manual_mac(mac: str, where: str) -> str:
+    """Validate a manually assigned MAC address: colon-separated hex
+    in vCenter's manual range (00:50:56:00:00:00–00:50:56:3F:FF:FF).
+    Returns the MAC lowercased so comparisons are case-insensitive."""
+    if not isinstance(mac, str) or not _MAC_RE.match(mac):
+        raise ConfigError(
+            f"{where}: mac {mac!r} must look like '00:50:56:11:22:33'"
+        )
+    octets = [int(o, 16) for o in mac.split(":")]
+    if octets[:3] != [0x00, 0x50, 0x56] or octets[3] > 0x3F:
+        raise ConfigError(
+            f"{where}: mac {mac!r} is outside vCenter's manual range "
+            "(00:50:56:00:00:00–00:50:56:3F:FF:FF)"
+        )
+    return mac.lower()
+
+
+def expected_memory_reservation_mb(spec: VmSpec) -> int | None:
+    """The memory reservation (MB) a VM should show live, or None when
+    the lab declares none. An explicit memory_reservation_mb wins;
+    otherwise passthrough/dynamic GPU VMs get a full reservation
+    (memory locked to max — the GPU rule in specs.build_create_spec).
+    vGPU VMs get no automatic reservation."""
+    if spec.memory_reservation_mb is not None:
+        return spec.memory_reservation_mb
+    if spec.gpu is not None and spec.gpu.mode in ("passthrough", "dynamic"):
+        return spec.memory_mb
+    return None
+
+
 def _require(mapping: dict, key: str, where: str):
     if key not in mapping or mapping[key] is None:
         raise ConfigError(f"missing required key {key!r} in {where}")
@@ -920,11 +1016,24 @@ def _load_vm(raw: dict, warnings: list[str]) -> VmSpec:
                 f"{where}: nic {i} is SR-IOV, so `type` does not apply "
                 "(an SR-IOV NIC is a virtual function, not an emulated card)"
             )
+        ip_mode = n.get("ip_mode")
+        if ip_mode is not None and ip_mode not in IP_MODES:
+            raise ConfigError(f"{where}: nic {i} ip_mode must be one of {IP_MODES}")
+        mac = n.get("mac")
+        if mac is not None:
+            mac = validate_manual_mac(mac, f"{where} nic {i}")
+        if sriov and mac is not None:
+            raise ConfigError(
+                f"{where}: nic {i} is SR-IOV, so `mac` does not apply "
+                "(a virtual function's MAC is managed by the physical function)"
+            )
         nics.append(
             NicSpec(
                 network=_require(n, "network", f"{where} nic {i}"),
                 type=n.get("type", "vmxnet3"),
                 sriov=sriov,
+                ip_mode=ip_mode,
+                mac=mac,
             )
         )
     if not nics:
@@ -1008,6 +1117,20 @@ def _load_vm(raw: dict, warnings: list[str]) -> VmSpec:
     if disk_enable_uuid is not True and disk_enable_uuid is not False and disk_enable_uuid != RANDOM:
         raise ConfigError(f"{where}: disk_enable_uuid must be true, false or 'random'")
 
+    # initramfs_virtio is a Linux-only concept (only a Linux guest has
+    # an initramfs with virtio modules in it); None means unset.
+    initramfs_virtio = raw.get("initramfs_virtio")
+    if initramfs_virtio is not None and initramfs_virtio is not True and initramfs_virtio is not False:
+        raise ConfigError(f"{where}: initramfs_virtio must be true, false or omitted")
+    if initramfs_virtio is not None and not is_linux_guest(guest_id):
+        raise ConfigError(
+            f"{where}: initramfs_virtio is Linux-only "
+            f"(guest {guest_id!r} is not Linux)"
+        )
+    consolidation_needed = raw.get("consolidation_needed", False)
+    if consolidation_needed is not True and consolidation_needed is not False:
+        raise ConfigError(f"{where}: consolidation_needed must be true or false")
+
     cpus = int(raw.get("cpus", 2))
     cores = int(raw.get("cores_per_socket", 1))
     if cpus <= 0 or cores <= 0 or cpus % cores != 0:
@@ -1026,6 +1149,37 @@ def _load_vm(raw: dict, warnings: list[str]) -> VmSpec:
     if not _HW_VERSION_RE.match(hw):
         raise ConfigError(f"{where}: hardware_version {hw!r} should look like 'vmx-20'")
     folder = validate_folder_path(raw.get("folder", ""), where)
+
+    # CPU / memory reservations: non-negative integers (None = no
+    # reservation). A memory reservation cannot exceed the VM's memory,
+    # and is rejected on passthrough/dynamic GPU VMs — those already
+    # get a full memory reservation from the GPU rule, so an explicit
+    # value would be contradictory (vGPU VMs may declare one).
+    cpu_reservation_mhz = raw.get("cpu_reservation_mhz")
+    if cpu_reservation_mhz is not None:
+        if not isinstance(cpu_reservation_mhz, int) or isinstance(cpu_reservation_mhz, bool) or cpu_reservation_mhz < 0:
+            raise ConfigError(
+                f"{where}: cpu_reservation_mhz must be a non-negative integer, "
+                f"got {cpu_reservation_mhz!r}"
+            )
+    memory_reservation_mb = raw.get("memory_reservation_mb")
+    if memory_reservation_mb is not None:
+        if not isinstance(memory_reservation_mb, int) or isinstance(memory_reservation_mb, bool) or memory_reservation_mb < 0:
+            raise ConfigError(
+                f"{where}: memory_reservation_mb must be a non-negative integer, "
+                f"got {memory_reservation_mb!r}"
+            )
+        if memory_reservation_mb > int(raw.get("memory_mb", 4096)):
+            raise ConfigError(
+                f"{where}: memory_reservation_mb ({memory_reservation_mb}) exceeds "
+                f"memory_mb ({raw.get('memory_mb', 4096)})"
+            )
+        if gpu is not None and gpu.mode in ("passthrough", "dynamic"):
+            raise ConfigError(
+                f"{where}: memory_reservation_mb does not apply to a "
+                f"{gpu.mode} GPU VM — it already gets a full memory "
+                "reservation (memory locked to max) from the GPU rule"
+            )
 
     return VmSpec(
         name=name,
@@ -1053,6 +1207,10 @@ def _load_vm(raw: dict, warnings: list[str]) -> VmSpec:
         fast_boot=fast_boot,
         tools_status=tools_status,
         disk_enable_uuid=disk_enable_uuid,
+        initramfs_virtio=initramfs_virtio,
+        consolidation_needed=consolidation_needed,
+        cpu_reservation_mhz=cpu_reservation_mhz,
+        memory_reservation_mb=memory_reservation_mb,
         cpu_hot_add=bool(raw.get("cpu_hot_add", False)),
         memory_hot_add=bool(raw.get("memory_hot_add", False)),
         nested_virt=bool(raw.get("nested_virt", False)),
@@ -1096,10 +1254,21 @@ def load_lab(path: str | Path = "environments/default/vms.yaml") -> LabConfig:
     if not vms:
         raise ConfigError("no VMs defined in vms.yaml")
 
+    # Manual MACs must be unique across the lab: vCenter does not
+    # enforce it at create time, but two VMs sharing a MAC is a real
+    # network break — the lab must not model one by accident.
+    seen_macs: dict[str, str] = {}
     for vm in vms:
         for nic in vm.nics:
             if nic.network not in networks:
                 raise ConfigError(f"VM {vm.name!r}: nic network {nic.network!r} is not in networks:")
+            if nic.mac is not None:
+                if nic.mac in seen_macs:
+                    raise ConfigError(
+                        f"VM {vm.name!r}: manual MAC {nic.mac} is already used "
+                        f"by VM {seen_macs[nic.mac]!r} — MACs must be unique"
+                    )
+                seen_macs[nic.mac] = vm.name
         if vm.vapp_container and vm.vapp_container not in (lab.get("vapps") or []):
             raise ConfigError(
                 f"VM {vm.name!r}: vapp_container {vm.vapp_container!r} is not in lab.vapps:"
@@ -1191,9 +1360,11 @@ def load_declared_assignments(path: str | Path = "environments/default/vms.yaml"
     Each entry carries the seed-resolved attributes (cbt, power_state,
     fast_boot, tools_status, disk_enable_uuid, boot_delay_ms) plus the
     declared disk layout (basic/dynamic types and volumes), the
-    declared snapshot names and the declared folder path. Shared by
-    the query tool and the inventory API so both show the same
-    declared-vs-live view.
+    declared snapshot names, the declared folder path, and the
+    migration dimensions: boot-disk controller kind, initramfs virtio
+    state, consolidation need, per-NIC IP modes / MACs, CPU topology
+    and reservations. Shared by the query tool and the inventory API
+    so both show the same declared-vs-live view.
     """
     try:
         lab = load_lab(path)
@@ -1206,6 +1377,15 @@ def load_declared_assignments(path: str | Path = "environments/default/vms.yaml"
         entry["disk_layout"] = disk_layout_summary(vm)
         entry["snapshots"] = [s.name for s in vm.snapshots]
         entry["folder"] = vm.folder
+        entry["boot_disk_controller"] = vm.disks[0].controller if vm.disks else None
+        entry["disk_controllers"] = [d.controller for d in vm.disks]
+        entry["initramfs_virtio"] = vm.initramfs_virtio
+        entry["consolidation_needed"] = vm.consolidation_needed
+        entry["ip_modes"] = [n.ip_mode for n in vm.nics]
+        entry["macs"] = [n.mac for n in vm.nics]
+        entry["cores_per_socket"] = vm.cores_per_socket
+        entry["cpu_reservation_mhz"] = vm.cpu_reservation_mhz
+        entry["memory_reservation_mb"] = expected_memory_reservation_mb(vm)
         declared[vm.name] = entry
     return declared
 
@@ -1224,6 +1404,25 @@ DISK_LAYOUT_EXTRA_CONFIG_KEY = "lab.diskLayout"
 # guest OS sees its disks' UUIDs. Unlike the layout key, this one is
 # stamped on every VM (TRUE/FALSE) so the live value is unambiguous.
 DISK_ENABLE_UUID_EXTRA_CONFIG_KEY = "disk.EnableUUID"
+
+# extraConfig key carrying the declared initramfs virtio state
+# (TRUE/FALSE). Stamped only when initramfs_virtio is set (Linux VMs
+# whose initramfs was inventoried); unset VMs carry no key.
+INITRAMFS_VIRTIO_EXTRA_CONFIG_KEY = "lab.initramfsVirtio"
+
+# extraConfig key carrying the declared snapshot-consolidation state.
+# Stamped on every VM (TRUE/FALSE, like disk.EnableUUID) so the live
+# value is unambiguous — vCenter's own runtime.consolidationNeeded is
+# always False under vcsim, so the declared value is what preflight
+# reads.
+CONSOLIDATION_NEEDED_EXTRA_CONFIG_KEY = "lab.consolidationNeeded"
+
+
+def nic_ip_mode_extra_config_key(index: int) -> str:
+    """The extraConfig key for NIC ``index``'s declared IP mode
+    (0-based, matching "Network adapter N" labels: adapter 1 is nic0).
+    Stamped only when the NIC declares ip_mode."""
+    return f"lab.nic{index}.ipMode"
 
 
 def disk_layout_summary(vm: VmSpec) -> dict:

@@ -20,7 +20,12 @@ import json
 from pyVmomi import vim
 
 from . import devices
-from .config import DISK_ENABLE_UUID_EXTRA_CONFIG_KEY, DISK_LAYOUT_EXTRA_CONFIG_KEY
+from .config import (
+    CONSOLIDATION_NEEDED_EXTRA_CONFIG_KEY,
+    DISK_ENABLE_UUID_EXTRA_CONFIG_KEY,
+    DISK_LAYOUT_EXTRA_CONFIG_KEY,
+    INITRAMFS_VIRTIO_EXTRA_CONFIG_KEY,
+)
 from .vcenter import (
     connect,
     disconnect,
@@ -36,6 +41,17 @@ def _disk_label_number(device) -> int:
     """The N in a disk's "Hard disk N" label, for ordering disks the
     way the spec lists them (live devices are not guaranteed to come
     back in creation order). Unparseable labels sort last."""
+    label = getattr(device.deviceInfo, "label", "") or ""
+    try:
+        return int(label.rsplit(" ", 1)[1])
+    except (ValueError, IndexError):
+        return 1 << 30
+
+
+def _nic_label_number(device) -> int:
+    """The N in a NIC's "Network adapter N" label (1-based), for
+    matching a live NIC to its declared index (0-based, as used by the
+    lab.nic<N>.ipMode extraConfig keys). Unparseable labels sort last."""
     label = getattr(device.deviceInfo, "label", "") or ""
     try:
         return int(label.rsplit(" ", 1)[1])
@@ -219,10 +235,17 @@ def _nic_info(device) -> dict:
         network, backing_type = None, type(backing).__name__ if backing else None
     return {
         "label": device.deviceInfo.label,
+        # 0-based NIC index from the label ("Network adapter 1" is
+        # index 0) — matches the lab.nic<N>.ipMode extraConfig keys
+        # and the declared NIC order in vms.yaml.
+        "index": _nic_label_number(device) - 1,
         "type": type(device).__name__,
         "network": network,
         "backing": backing_type,
         "mac": device.macAddress,
+        # "generated" (vCenter assigned the MAC) or "manual" (the lab
+        # set one — live state, served back by vcsim).
+        "address_type": getattr(device, "addressType", None),
         "connected": bool(device.connectable.connected) if device.connectable else None,
         "sriov": isinstance(device, vim.vm.device.VirtualSriovEthernetCard),
     }
@@ -267,14 +290,29 @@ def summarize_vm(
     # Declared basic/dynamic disk layout, stamped into extraConfig at
     # create time for VMs with dynamic disks (vcsim serves extraConfig
     # back intact). None for basic-only VMs and for VMs built before
-    # the feature existed.
+    # the feature existed. The same pattern carries the other
+    # declared-only migration facts: initramfs virtio state (only when
+    # set), consolidation need (always stamped TRUE/FALSE) and per-NIC
+    # IP modes (lab.nic<N>.ipMode, only when set).
     disk_layout = None
     disk_enable_uuid = None
+    initramfs_virtio = None
+    consolidation_needed = None
+    nic_ip_modes: dict[int, str] = {}
     for opt in config.extraConfig or []:
         if opt.key == DISK_LAYOUT_EXTRA_CONFIG_KEY:
             disk_layout = opt.value
         elif opt.key == DISK_ENABLE_UUID_EXTRA_CONFIG_KEY:
             disk_enable_uuid = str(opt.value).strip().lower() == "true"
+        elif opt.key == INITRAMFS_VIRTIO_EXTRA_CONFIG_KEY:
+            initramfs_virtio = str(opt.value).strip().lower() == "true"
+        elif opt.key == CONSOLIDATION_NEEDED_EXTRA_CONFIG_KEY:
+            consolidation_needed = str(opt.value).strip().lower() == "true"
+        elif opt.key.startswith("lab.nic") and opt.key.endswith(".ipMode"):
+            try:
+                nic_ip_modes[int(opt.key[len("lab.nic") : -len(".ipMode")])] = opt.value
+            except ValueError:
+                pass
 
     datastore_names = {}
     for ds in vm.datastore or []:
@@ -316,6 +354,19 @@ def summarize_vm(
             snapshots = None
         current_snapshot = None
     disk_entries = [_disk_info(d, datastore_names) for d in disks]
+    # Each disk's controller kind, read live from its controller's
+    # device class (matched by controllerKey). "unknown" when the live
+    # controller carries no kind information — vcsim serves NVMe
+    # controllers back as the base VirtualController, so an NVMe boot
+    # disk reads back "unknown" and only the declared kind (from
+    # vms.yaml, attached below) says nvme.
+    controller_kinds = {
+        dev.key: devices.controller_kind_for_class(type(dev).__name__)
+        for dev in hw.device
+        if isinstance(dev, vim.vm.device.VirtualController)
+    }
+    for entry, disk in zip(disk_entries, disks):
+        entry["controller"] = controller_kinds.get(disk.controllerKey, "unknown")
     # Attach the declared basic/dynamic type + volume to each live disk
     # (matched by 1-based index) when the lab file was loaded — the
     # type is declared-only, so it comes from vms.yaml, not the device.
@@ -324,6 +375,36 @@ def summarize_vm(
         entry["disk_type"] = declared_disk["disk_type"]
         entry["volume"] = declared_disk["volume"]
         entry["volume_kind"] = declared_disk["volume_kind"]
+    declared_controllers = (declared or {}).get("disk_controllers") or []
+    for entry, declared_kind in zip(disk_entries, declared_controllers):
+        entry["controller_declared"] = declared_kind
+    # The boot disk is the first disk (disks[0] — the boot order starts
+    # with it on every lab VM); its controller kind is what a
+    # migration tool checks first, since boot-disk driver failures are
+    # the most common reason a migrated VM won't start.
+    boot_disk_controller = disk_entries[0]["controller"] if disk_entries else None
+    # Per-NIC declared IP modes, matched to live NICs by label index.
+    nic_entries = [_nic_info(n) for n in nics]
+    for entry in nic_entries:
+        entry["ip_mode"] = nic_ip_modes.get(entry["index"])
+    # CPU / memory reservations (live settings from the create spec).
+    # Guarded: config.cpuAllocation / memoryAllocation are plain
+    # attributes on real VMs, but test fixtures may omit them — and a
+    # MagicMock attribute would otherwise leak a Mock into the
+    # summary, so only real ints/bools are accepted.
+    def _reservation(alloc, field):
+        value = getattr(alloc, field, None) if alloc is not None else None
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    def _expandable(alloc):
+        value = getattr(alloc, "expandableReservation", None) if alloc is not None else None
+        return value if isinstance(value, bool) else None
+
+    cpu_alloc = getattr(config, "cpuAllocation", None)
+    mem_alloc = getattr(config, "memoryAllocation", None)
+    cpu_reservation_mhz = _reservation(cpu_alloc, "reservation")
+    memory_reservation_mb = _reservation(mem_alloc, "reservation")
+    memory_reservation_expandable = _expandable(mem_alloc)
     summary = {
         "name": vm.name,
         "path": config.files.vmPathName,
@@ -344,7 +425,25 @@ def summarize_vm(
         "secure_boot": bool(boot.efiSecureBootEnabled) if boot else False,
         "cpus": config.hardware.numCPU,
         "cores_per_socket": config.hardware.numCoresPerSocket,
+        # Socket count, derived: numCPUs / numCoresPerSocket (both are
+        # live config values, so the topology reads straight off the
+        # VM — 8 vCPU as 1x8, 2x4, 4x2 or 8x1 across the lab). Only
+        # real ints count — a Mock fixture must not produce a socket
+        # count.
+        "sockets": (
+            config.hardware.numCPU // config.hardware.numCoresPerSocket
+            if isinstance(config.hardware.numCPU, int)
+            and isinstance(config.hardware.numCoresPerSocket, int)
+            and config.hardware.numCoresPerSocket
+            else None
+        ),
         "memory_mb": config.hardware.memoryMB,
+        # Live CPU / memory reservations (MHz / MB; None when the
+        # summary predates the fields). GPU passthrough/dynamic VMs
+        # show a full memory reservation (locked to max).
+        "cpu_reservation_mhz": cpu_reservation_mhz,
+        "memory_reservation_mb": memory_reservation_mb,
+        "memory_reservation_expandable": memory_reservation_expandable,
         "cpu_hot_add": config.cpuHotAddEnabled,
         "memory_hot_add": config.memoryHotAddEnabled,
         "nested_virt": bool(getattr(config, "nestedHVEnabled", False)),
@@ -360,6 +459,11 @@ def summarize_vm(
         "cbt": cbt,
         "controllers": sorted(set(controllers.values())),
         "disks": disk_entries,
+        # Live boot-disk controller kind ("unknown" for NVMe — vcsim
+        # serves NVMe controllers as the base VirtualController; the
+        # declared kind is on the disk entry as controller_declared
+        # when the lab file was loaded).
+        "boot_disk_controller": boot_disk_controller,
         # Live disk-layout string from extraConfig (None for basic-only
         # VMs); the declared per-disk types live on the disk entries
         # above when the lab file was loaded.
@@ -367,7 +471,17 @@ def summarize_vm(
         # Live disk.EnableUUID from extraConfig (None for VMs built
         # before the feature existed — the vSphere default is FALSE).
         "disk_enable_uuid": disk_enable_uuid,
-        "nics": [_nic_info(n) for n in nics],
+        # Live initramfs virtio state from extraConfig (None when the
+        # VM never declared one — non-Linux VMs, or Linux VMs built
+        # before the feature). Declared-only by nature: vCenter cannot
+        # know what is in a guest initramfs.
+        "initramfs_virtio": initramfs_virtio,
+        # Declared consolidation need from extraConfig (always stamped
+        # TRUE/FALSE) alongside vCenter's own runtime value — the two
+        # differ under vcsim, which always reports False.
+        "consolidation_needed": consolidation_needed,
+        "consolidation_needed_live": runtime.get("consolidation_needed"),
+        "nics": nic_entries,
         "tools_status": tools_status,
         "tools_running_status": tools_running_status,
         "ip": ip,
@@ -419,6 +533,7 @@ def summarize_lab(si, names: list[str] | None = None, declared: dict | None = No
         [
             "runtime.powerState",
             "runtime.host",
+            "runtime.consolidationNeeded",
             "config.changeTrackingEnabled",
             "config.bootOptions.bootDelay",
             "guest.toolsStatus",
@@ -451,6 +566,7 @@ def summarize_lab(si, names: list[str] | None = None, declared: dict | None = No
                 runtime={
                     "power": props.get("runtime.powerState"),
                     "host": host_names.get(host._moId) if host is not None else None,
+                    "consolidation_needed": props.get("runtime.consolidationNeeded"),
                     "cbt": props.get("config.changeTrackingEnabled"),
                     "boot_delay_ms": props.get("config.bootOptions.bootDelay"),
                     "tools_status": props.get("guest.toolsStatus"),
@@ -632,11 +748,24 @@ def _disk_short(d: dict) -> str:
     return f"{text} [{disk_type}]"
 
 
+def _nic_short(n: dict) -> str:
+    """One-line NIC description, e.g. ``Vmxnet3@DVPG0 static`` or
+    ``E1000@VM Network dhcp [manual MAC 00:50:56:11:22:33]``. The
+    bracketed part is the declared IP mode (static/dhcp) and a manual
+    MAC when the NIC has one; both are absent when unset."""
+    text = f"{n['type'].replace('Virtual', '')}@{n['network']}"
+    if n.get("ip_mode"):
+        text += f" {n['ip_mode']}"
+    if n.get("address_type") == "manual":
+        text += f" [manual MAC {n.get('mac')}]"
+    return text
+
+
 def print_table(summaries: list[dict]) -> None:
     for s in summaries:
         gpu = ", ".join(_gpu_short(g) for g in s["gpus"]) or "—"
         disks = ", ".join(_disk_short(d) for d in s["disks"])
-        nics = ", ".join(f"{n['type'].replace('Virtual', '')}@{n['network']}" for n in s["nics"])
+        nics = ", ".join(_nic_short(n) for n in s["nics"])
         tag = " [template]" if s.get("template") else ""
         print(f"{s['name']}{tag} [{s['power']}] {s['guest_id']} {s['cpus']}vCPU {s['memory_mb']}MB {s['firmware']}")
         folder = s.get("folder")
@@ -650,6 +779,20 @@ def print_table(summaries: list[dict]) -> None:
             props = ", ".join(f"{x['id']}={x['value']}" for x in s["vapp"]["properties"])
             print(f"  appliance: {p['name']} {p['version']} by {p['vendor']} ({props})")
         print(f"  hw {s['hardware_version']} tpm={s['tpm']} gpu={gpu} boot={' > '.join(s['boot_order']) or '(default)'}")
+        # CPU topology + reservations: sockets x cores/socket, and any
+        # non-zero reservation (a full memory reservation reads as
+        # "mem reservation 32768MB (locked)").
+        sockets, cores = s.get("sockets"), s.get("cores_per_socket")
+        topology = f"{sockets}x{cores}" if sockets and cores else "?"
+        topo_line = f"  topology: {topology} cores/socket"
+        cpu_res = s.get("cpu_reservation_mhz")
+        if cpu_res:
+            topo_line += f"; cpu reservation {cpu_res}MHz"
+        mem_res = s.get("memory_reservation_mb")
+        if mem_res:
+            locked = "" if s.get("memory_reservation_expandable", True) else " (locked)"
+            topo_line += f"; mem reservation {mem_res}MB{locked}"
+        print(topo_line)
         tools_line = f"tools={s['tools_status']}/{s['tools_running_status']}"
         if s.get("tools_status_mismatch"):
             tools_line += (
@@ -663,7 +806,20 @@ def print_table(summaries: list[dict]) -> None:
         if s.get("snapshot_count"):
             names = ", ".join(x["name"] for x in s["snapshots"])
             print(f"  snapshots: {names} ({s['snapshot_count']})")
-        print(f"  controllers: {', '.join(s['controllers'])}")
+        # Declared-only migration facts (None when unset): initramfs
+        # virtio state and snapshot-consolidation need.
+        extras = []
+        if s.get("initramfs_virtio") is not None:
+            extras.append(f"initramfs_virtio={s['initramfs_virtio']}")
+        if s.get("consolidation_needed"):
+            extras.append("consolidation_needed=true")
+        if extras:
+            print(f"  {'; '.join(extras)}")
+        boot_ctrl = s.get("boot_disk_controller")
+        ctrl_line = f"  controllers: {', '.join(s['controllers'])}"
+        if boot_ctrl:
+            ctrl_line += f" (boot disk: {boot_ctrl})"
+        print(ctrl_line)
         print(f"  disks: {disks}")
         # When the lab file was not loaded there is no declared type on
         # the disk entries; the live extraConfig string still shows the

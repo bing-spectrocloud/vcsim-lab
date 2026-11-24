@@ -797,3 +797,76 @@ warnings, both vcsim limits); the API serves both NICs as
 VirtualSriovEthernetCard with sriov true. Saved model re-saved
 (448 files, 95 duplicates removed) and the restart round-trip
 verified (32 VMs, 0 failures).
+
+## 28. Five migration dimensions for preflight (2026-11-24)
+
+Prompt: "I also want to add more VMs to help with the migration"
+plus five bullets: (1) disk controller type — cheap to collect
+from vCenter, boot-disk driver failures are the most common reason
+a migrated VM won't start; (2) Linux initramfs virtio check, with
+a fix, fitting the NIC-fix pattern (guest recipe adding virtio
+modules and rebuilding initramfs, run alongside the NIC fix);
+(3) static IP / DHCP and manual MACs — catches network breakage
+going with the NIC-name problem; (4) snapshot consolidation
+needed and datastore free space — both needed for warm migration,
+one property each to read; (5) CPU topology and reservations,
+including memory locked to max on the GPU passthrough VMs the lab
+profile already models.
+
+Lab side only (preflight's checks and fix recipes are separate
+work in the other chat). Each dimension was probed live against
+vcsim v0.56.2 first, and the lab is honest about what is live vs
+declared-only:
+
+- Boot-disk controller: all seven kinds now serve as a boot disk
+  somewhere — NVMe 18, LSI Logic 5, PVSCSI 4, LSI SAS 4, AHCI 1
+  (new win2022-dc), IDE 1 (new rhel7-legacy), BusLogic 1
+  (winxp64-legacy switched from LSI Logic). Live except NVMe:
+  vcsim serves NVMe controllers as the base VirtualController, so
+  an NVMe boot disk reads "unknown" live and verify warns
+  (best-effort) instead of failing. BusLogic needs `sharedBus`
+  set on create.
+- Linux initramfs virtio: declared-only (guest state vCenter
+  cannot know), `initramfs_virtio: true | false` stamped into
+  extraConfig as `lab.initramfsVirtio`; Linux-only, validated on
+  load. 16 true, 3 false (centos8-legacy, rhel7-legacy,
+  ubuntu-2404-template).
+- Static IP / DHCP + manual MACs: `ip_mode` is declared-only
+  (extraConfig `lab.nic<N>.ipMode`, 0-based), 10 static / 26 DHCP
+  / 5 unset; manual MACs are live (addressType manual round-trips),
+  5 VMs, loader-validated to vCenter's manual range and unique.
+- Consolidation needed: declared-only (`lab.consolidationNeeded`,
+  always stamped), true on win11-secure and ubuntu-k8s-node (both
+  with 2 snapshots); the live runtime value is always false on
+  vcsim. Datastore free space is live but not settable — fixed
+  4 TiB capacity, free = capacity minus created disks, and the lab
+  is overcommitted on LocalDS_1, which reads -1728 GiB free after
+  a full build (vcsim does not clamp at zero). No fake live data:
+  preflight's free-space check is fixture-tested.
+- CPU topology + reservations: live. 8 vCPU as 1x8, 2x4, 4x2 and
+  8x1; CPU reservations on win2022-sql (2000 MHz) and rhel9-db
+  (1000 MHz), memory reservations on sles15-sap (8192 MB) and
+  win2019-fileserver (4096 MB). GPU passthrough/dynamic VMs get a
+  full memory reservation (locked to max, non-expandable), now
+  verified live as a core check; vGPU VMs get none.
+
+Two new VMs: `rhel7-legacy` (RHEL 7, BIOS, IDE boot disk, no
+virtio in initramfs, static IP + manual MAC — the migration-
+problem VM) and `win2022-dc` (Windows Server 2022 domain
+controller, EFI, AHCI boot disk, dual NIC with static + manual
+MAC on prod). The lab is now 34 VMs / 57 disks, 17 BIOS / 17 EFI.
+Query/verify/API surface every dimension; the README documents
+each dimension's live-vs-declared status and the VM table now
+covers all 34 VMs (it was missing 10 rows). Tests: 377 passed
+(58 new in tests/test_migration_dimensions.py).
+
+Drive-by fix found during validation: `govc object.save -f` does
+NOT wipe the model directory — it only overwrites same-named
+files, and filenames embed MoRefs, which differ between vcsim
+runs. Saving a fresh build over the old model left 346 stale
+files and the next `-load` served a mixed inventory (31 unique
+VMs, duplicates, stale values). `tools/save-model.sh` now wipes
+the model dir before saving. Live-validated: fresh build 34 VMs /
+119 steps / 0 failed, verify 0 failures (5 Secure Boot + 30
+tools-status + 18 NVMe-controller warnings, all vcsim limits);
+save/load round-trip verified (34 VMs, 16 snapshots, 0 failures).

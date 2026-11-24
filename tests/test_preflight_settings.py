@@ -542,8 +542,8 @@ class TestLabMatrix(unittest.TestCase):
             [n for n, _ in sriov],
             ["ubuntu-sriov-dpdk", "ubuntu-sriov-dpdk", "opnsense-fw"],
         )
-        # 55 disks (was 53 — the SR-IOV DPDK VM adds two disks).
-        self.assertEqual(sum(len(v.disks) for v in lab.vms), 55)
+        # 57 disks (was 55 — the domain controller and the RHEL 7 legacy VM add one each).
+        self.assertEqual(sum(len(v.disks) for v in lab.vms), 57)
 
     def test_sriov_dpdk_vm_has_two_sriov_nics(self):
         # The dedicated SR-IOV VM: exactly two virtual functions, one
@@ -593,3 +593,13 @@ class TestLabMatrix(unittest.TestCase):
         self.assertEqual(len(vm.nics), 1)
         self.assertEqual(vm.nics[0].network, "vm-network")
         self.assertFalse(vm.nics[0].sriov)
+        # Migration dimensions: virtio in the initramfs (the good
+        # case), no consolidation need, no reservations, DHCP with a
+        # generated MAC — nothing for the new preflight checks to flag.
+        self.assertIs(vm.initramfs_virtio, True)
+        self.assertFalse(vm.consolidation_needed)
+        self.assertIsNone(vm.cpu_reservation_mhz)
+        self.assertIsNone(vm.memory_reservation_mb)
+        self.assertEqual(vm.nics[0].ip_mode, "dhcp")
+        self.assertIsNone(vm.nics[0].mac)
+        self.assertEqual(vm.disks[0].controller, "lsi-sas")

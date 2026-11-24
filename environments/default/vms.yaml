@@ -92,6 +92,41 @@
 #   (VirtualSriovEthernetCard) instead of an emulated card; `type` does
 #   not apply to SR-IOV NICs. vcsim accepts an empty SriovBackingInfo;
 #   a real vCenter needs a physical function to bind it to.
+#   `ip_mode: static | dhcp` is the guest's IP configuration —
+#   declared-only (vSphere has no API property for it), stamped into
+#   extraConfig as lab.nic<N>.ipMode (0-based, adapter 1 is nic0).
+#   Omit it for NICs with no guest IP config (templates, data-plane
+#   VFs). `mac: "00:50:56:xx:xx:xx"` is a manually assigned MAC — LIVE
+#   state (addressType manual; vcsim serves it back); the loader
+#   validates the MAC is in vCenter's manual range and unique across
+#   the lab. `mac` does not apply to SR-IOV NICs.
+# - Disk controllers: nvme | pvscsi | lsi-sas | lsi-logic | ahci |
+#   ide | buslogic. The boot disk's controller is what a migration
+#   tool checks first (boot-disk driver failures are the most common
+#   reason a migrated VM won't start). All seven kinds build and serve
+#   back live — except NVMe: vcsim serves NVMe controllers as the base
+#   VirtualController, so an NVMe boot disk's live controller reads
+#   "unknown" and only the declared kind says nvme (verify warns).
+# - `initramfs_virtio: true | false` (Linux-only) says whether the
+#   guest initramfs carries the virtio modules (virtio_blk /
+#   virtio_scsi / virtio_net) the VM needs to boot from a virtio disk
+#   and NIC after migration. Guest state vCenter cannot know, so
+#   declared-only: stamped into extraConfig (lab.initramfsVirtio).
+#   Omit it (None) for non-Linux VMs or uninventoried ones.
+# - `consolidation_needed: true | false` (default false) says whether
+#   the VM's snapshots need consolidation before warm migration.
+#   Declared-only (vcsim always reports runtime.consolidationNeeded
+#   False): stamped into extraConfig (lab.consolidationNeeded, always
+#   TRUE/FALSE). True cases live on VMs with snapshots.
+# - `cpu_reservation_mhz` / `memory_reservation_mb` are live CPU /
+#   memory reservations (ResourceAllocationInfo.reservation). A memory
+#   reservation cannot exceed memory_mb, and is rejected on
+#   passthrough/dynamic GPU VMs — those already get a full memory
+#   reservation (memory locked to max) from the GPU rule. vGPU VMs
+#   get no automatic reservation.
+# - `cores_per_socket` sets the CPU topology (numCoresPerSocket, live
+#   state): the lab spans 8 vCPU as 1x8, 2x4, 4x2 and 8x1, plus 1x4,
+#   2x2 and 4x1 for 4 vCPU VMs.
 # - `nested_virt: true` sets nestedHVEnabled in the create spec (the
 #   guest runs its own hypervisor); vcsim accepts it and serves it back.
 # - `extra_devices:` lists legacy devices added post-create (usb,
@@ -172,6 +207,7 @@ vms:
     cbt: random
     fast_boot: random
     tools_status: random
+    consolidation_needed: true   # 2 snapshots; needs consolidation before warm migration
     cpu_hot_add: true
     memory_hot_add: true
     disks:
@@ -180,7 +216,7 @@ vms:
     volumes:
       - { name: Data, kind: simple, disks: [2] }
     nics:
-      - { network: prod, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: dhcp }
     cdrom: { backing: client }
     boot_order: [disk, cdrom]
     snapshots:
@@ -192,7 +228,7 @@ vms:
     guest_id: windows2019srvNext_64Guest
     os_label: "Windows Server 2022 (64-bit)"
     cpus: 8
-    cores_per_socket: 4
+    cores_per_socket: 2
     memory_mb: 16384
     hardware_version: vmx-20
     firmware: efi
@@ -205,6 +241,7 @@ vms:
     fast_boot: random
     tools_status: toolsOk
     disk_enable_uuid: true   # SQL Server references disks by UUID; preflight checks it
+    cpu_reservation_mhz: 2000   # guaranteed CPU for the SQL host
     disks:
       - { size_gb: 100, controller: pvscsi, datastore: LocalDS_0, thin: true }
       - { size_gb: 500, controller: pvscsi, datastore: LocalDS_1, thin: false, eager: true, disk_type: dynamic }
@@ -212,8 +249,8 @@ vms:
     volumes:
       - { name: SQLData, kind: mirrored, disks: [2, 3] }
     nics:
-      - { network: prod, type: vmxnet3 }
-      - { network: backup, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: static, mac: "00:50:56:11:22:11" }
+      - { network: backup, type: vmxnet3, ip_mode: static }
     cdrom: null
     boot_order: [disk]
     snapshots:
@@ -246,7 +283,7 @@ vms:
     volumes:
       - { name: Scratch, kind: striped, disks: [2, 3] }
     nics:
-      - { network: prod, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk]
     snapshots:
@@ -269,6 +306,7 @@ vms:
     cbt: random
     fast_boot: random
     tools_status: random
+    memory_reservation_mb: 4096   # guaranteed memory for the file server
     disks:
       - { size_gb: 100, controller: pvscsi, datastore: LocalDS_0, thin: true }
       - { size_gb: 500, controller: pvscsi, datastore: LocalDS_1, thin: true, disk_type: dynamic }
@@ -276,7 +314,32 @@ vms:
     volumes:
       - { name: FileShare, kind: spanned, disks: [2, 3] }
     nics:
-      - { network: prod, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: static }
+    cdrom: null
+    boot_order: [disk]
+
+  - name: win2022-dc
+    annotation: "Windows Server 2022 domain controller, EFI, SATA boot disk, static IP + manual MAC on the prod NIC"
+    guest_id: windows2019srvNext_64Guest
+    os_label: "Windows Server 2022 (64-bit)"
+    cpus: 4
+    cores_per_socket: 2
+    memory_mb: 8192
+    hardware_version: vmx-20
+    firmware: efi
+    secure_boot: false
+    tpm: false
+    folder: lab/Prod
+    resource_pool: lab-general
+    power_state: poweredOn
+    cbt: random
+    fast_boot: random
+    tools_status: random
+    disks:
+      - { size_gb: 100, controller: ahci, datastore: LocalDS_0, thin: true }
+    nics:
+      - { network: prod, type: vmxnet3, ip_mode: static, mac: "00:50:56:11:22:44" }
+      - { network: backup, type: vmxnet3, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk]
 
@@ -300,7 +363,7 @@ vms:
     disks:
       - { size_gb: 60, controller: lsi-logic, datastore: LocalDS_2, thin: true }
     nics:
-      - { network: vm-network, type: e1000 }
+      - { network: vm-network, type: e1000, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk, network]
 
@@ -322,9 +385,9 @@ vms:
     fast_boot: false
     tools_status: toolsOld
     disks:
-      - { size_gb: 40, controller: lsi-logic, datastore: LocalDS_2, thin: true }
+      - { size_gb: 40, controller: buslogic, datastore: LocalDS_2, thin: true }
     nics:
-      - { network: vm-network, type: e1000 }
+      - { network: vm-network, type: e1000, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk, network]
 
@@ -348,7 +411,7 @@ vms:
     disks:
       - { size_gb: 60, controller: lsi-logic, datastore: LocalDS_2, thin: true }
     nics:
-      - { network: vm-network, type: e1000 }
+      - { network: vm-network, type: e1000, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk, network]
 
@@ -373,7 +436,7 @@ vms:
     disks:
       - { size_gb: 80, controller: lsi-logic, datastore: LocalDS_2, thin: true }
     nics:
-      - { network: vm-network, type: e1000 }
+      - { network: vm-network, type: e1000, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk, network]
 
@@ -383,7 +446,7 @@ vms:
     guest_id: ubuntu64Guest
     os_label: "Ubuntu Linux 24.04 (64-bit)"
     cpus: 8
-    cores_per_socket: 4
+    cores_per_socket: 8
     memory_mb: 32768
     hardware_version: vmx-20
     firmware: efi
@@ -403,11 +466,12 @@ vms:
     cbt: random
     fast_boot: random
     tools_status: random
+    initramfs_virtio: true
     disks:
       - { size_gb: 200, controller: nvme, datastore: LocalDS_0, thin: true }
       - { size_gb: 500, controller: nvme, datastore: LocalDS_1, thin: true }
     nics:
-      - { network: prod, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk]
     snapshots:
@@ -436,10 +500,11 @@ vms:
     cbt: random
     fast_boot: random
     tools_status: random
+    initramfs_virtio: true
     disks:
       - { size_gb: 100, controller: nvme, datastore: LocalDS_0, thin: true }
     nics:
-      - { network: prod, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk]
 
@@ -468,12 +533,13 @@ vms:
     cbt: random
     fast_boot: random
     tools_status: random
+    initramfs_virtio: true
     disks:
       - { size_gb: 500, controller: nvme, datastore: LocalDS_1, thin: true }
       - { size_gb: 500, controller: nvme, datastore: LocalDS_2, thin: true }
     nics:
-      - { network: prod, type: vmxnet3 }
-      - { network: nsx-overlay, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: dhcp }
+      - { network: nsx-overlay, type: vmxnet3, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk]
 
@@ -495,10 +561,11 @@ vms:
     cbt: random
     fast_boot: true
     tools_status: toolsOk
+    initramfs_virtio: true
     disks:
       - { size_gb: 40, controller: lsi-sas, datastore: LocalDS_2, thin: true }
     nics:
-      - { network: vm-network, type: e1000 }
+      - { network: vm-network, type: e1000, ip_mode: static, mac: "00:50:56:11:22:55" }
     cdrom: null
     boot_order: [network, disk]
     snapshots:
@@ -521,10 +588,11 @@ vms:
     cbt: random
     fast_boot: random
     tools_status: random
+    initramfs_virtio: true
     disks:
       - { size_gb: 50, controller: nvme, datastore: LocalDS_0, thin: true }
     nics:
-      - { network: prod, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk, network]
 
@@ -533,7 +601,7 @@ vms:
     guest_id: rhel9_64Guest
     os_label: "Red Hat Enterprise Linux 9 (64-bit)"
     cpus: 8
-    cores_per_socket: 4
+    cores_per_socket: 1
     memory_mb: 32768
     hardware_version: vmx-20
     firmware: bios
@@ -546,12 +614,14 @@ vms:
     fast_boot: random
     tools_status: random
     disk_enable_uuid: true   # DB host with UUID-referenced disks; preflight checks it
+    initramfs_virtio: true
+    cpu_reservation_mhz: 1000   # guaranteed CPU for the DB host
     disks:
       - { size_gb: 80, controller: pvscsi, datastore: LocalDS_0, thin: true }
       - { size_gb: 500, controller: pvscsi, datastore: LocalDS_1, thin: false, eager: true }
       - { size_gb: 200, controller: pvscsi, datastore: LocalDS_2, thin: true }
     nics:
-      - { network: prod, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: static, mac: "00:50:56:11:22:22" }
     cdrom: { backing: client }
     boot_order: [disk, cdrom]
     snapshots:
@@ -575,12 +645,14 @@ vms:
     cbt: random
     fast_boot: random
     tools_status: random
+    initramfs_virtio: true
+    memory_reservation_mb: 8192   # guaranteed memory for the SAP host
     disks:
       - { size_gb: 150, controller: nvme, datastore: LocalDS_0, thin: true }
       - { size_gb: 200, controller: nvme, datastore: LocalDS_1, thin: true }
       - { size_gb: 10, controller: nvme, datastore: LocalDS_0, thin: true, shared: true }
     nics:
-      - { network: prod, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: dhcp }
     cdrom: { backing: client }
     boot_order: [cdrom, disk]
     snapshots:
@@ -603,12 +675,13 @@ vms:
     cbt: random
     fast_boot: random
     tools_status: random
+    initramfs_virtio: true
     disks:
       - { size_gb: 1024, controller: pvscsi, datastore: LocalDS_0, thin: true }
       - { size_gb: 1024, controller: pvscsi, datastore: LocalDS_1, thin: true }
       - { size_gb: 1024, controller: pvscsi, datastore: LocalDS_2, thin: true }
     nics:
-      - { network: prod, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk, network]
 
@@ -634,7 +707,7 @@ vms:
       - { size_gb: 200, controller: lsi-sas, datastore: LocalDS_2, thin: true }
       - { size_gb: 200, controller: lsi-sas, datastore: LocalDS_2, backing: rdm }
     nics:
-      - { network: vm-network, type: e1000e }
+      - { network: vm-network, type: e1000e, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk]
 
@@ -659,7 +732,7 @@ vms:
       - { size_gb: 80, controller: lsi-sas, datastore: LocalDS_0, thin: true }
       - { size_gb: 200, controller: lsi-sas, datastore: LocalDS_1, thin: true }
     nics:
-      - { network: vm-network, type: e1000 }
+      - { network: vm-network, type: e1000, ip_mode: static }
     cdrom: null
     boot_order: [disk]
     snapshots:
@@ -682,11 +755,37 @@ vms:
     cbt: random
     fast_boot: false
     tools_status: toolsOld
+    initramfs_virtio: false   # no virtio modules in the initramfs; preflight's initramfs check warns
     disks:
       - { size_gb: 60, controller: lsi-logic, datastore: LocalDS_2, thin: false, eager: false }
       - { size_gb: 100, controller: lsi-logic, datastore: LocalDS_2, thin: true, disk_mode: independent-nonpersistent }
     nics:
-      - { network: vm-network, type: e1000 }
+      - { network: vm-network, type: e1000, ip_mode: dhcp }
+    cdrom: null
+    boot_order: [disk, network]
+
+  - name: rhel7-legacy
+    annotation: "RHEL 7 legacy host, BIOS, IDE boot disk, no virtio in initramfs, static IP + manual MAC — the migration-problem VM"
+    guest_id: rhel7_64Guest
+    os_label: "Red Hat Enterprise Linux 7 (64-bit)"
+    cpus: 2
+    cores_per_socket: 1
+    memory_mb: 4096
+    hardware_version: vmx-19
+    firmware: bios
+    secure_boot: false
+    tpm: false
+    folder: lab/Lab/Legacy
+    resource_pool: lab-general
+    power_state: poweredOff
+    cbt: random
+    fast_boot: false
+    tools_status: toolsOld
+    initramfs_virtio: false   # RHEL 7 install predates virtio in the initramfs; preflight's initramfs check warns
+    disks:
+      - { size_gb: 40, controller: ide, datastore: LocalDS_2, thin: true }
+    nics:
+      - { network: vm-network, type: e1000, ip_mode: static, mac: "00:50:56:11:22:33" }
     cdrom: null
     boot_order: [disk, network]
 
@@ -695,7 +794,7 @@ vms:
     guest_id: ubuntu64Guest
     os_label: "Ubuntu Linux (64-bit)"
     cpus: 4
-    cores_per_socket: 2
+    cores_per_socket: 1
     memory_mb: 16384
     hardware_version: vmx-20
     firmware: efi
@@ -707,11 +806,12 @@ vms:
     cbt: random
     fast_boot: random
     tools_status: random
+    initramfs_virtio: true
     nested_virt: true
     disks:
       - { size_gb: 100, controller: nvme, datastore: LocalDS_0, thin: true }
     nics:
-      - { network: prod, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk, network]
 
@@ -720,7 +820,7 @@ vms:
     guest_id: ubuntu64Guest
     os_label: "Ubuntu Linux 24.04 (64-bit)"
     cpus: 4
-    cores_per_socket: 2
+    cores_per_socket: 4
     memory_mb: 8192
     hardware_version: vmx-20
     firmware: bios
@@ -732,14 +832,16 @@ vms:
     cbt: random
     fast_boot: random
     tools_status: toolsOk
+    initramfs_virtio: true
+    consolidation_needed: true   # 2 snapshots; needs consolidation before warm migration
     cpu_hot_add: true
     memory_hot_add: true
     disks:
       - { size_gb: 100, controller: nvme, datastore: LocalDS_0, thin: true }
       - { size_gb: 100, controller: nvme, datastore: LocalDS_1, thin: true }
     nics:
-      - { network: prod, type: vmxnet3 }
-      - { network: backup, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: dhcp }
+      - { network: backup, type: vmxnet3, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk, network]
     snapshots:
@@ -763,6 +865,7 @@ vms:
     cbt: false
     fast_boot: random
     tools_status: random
+    initramfs_virtio: true
     disks:
       - { size_gb: 100, controller: nvme, datastore: LocalDS_0, thin: true }
       - { size_gb: 200, controller: nvme, datastore: LocalDS_1, thin: true }
@@ -778,7 +881,7 @@ vms:
     guest_id: ubuntu64Guest
     os_label: "Ubuntu Linux 24.04 (64-bit)"
     cpus: 16
-    cores_per_socket: 8
+    cores_per_socket: 4
     memory_mb: 65536
     hardware_version: vmx-20
     firmware: efi
@@ -798,10 +901,11 @@ vms:
     cbt: random
     fast_boot: random
     tools_status: random
+    initramfs_virtio: true
     disks:
       - { size_gb: 500, controller: nvme, datastore: LocalDS_1, thin: true }
     nics:
-      - { network: prod, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk]
 
@@ -828,10 +932,11 @@ vms:
     cbt: random
     fast_boot: random
     tools_status: random
+    initramfs_virtio: true
     disks:
       - { size_gb: 200, controller: nvme, datastore: LocalDS_0, thin: true }
     nics:
-      - { network: prod, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk]
 
@@ -840,7 +945,7 @@ vms:
     guest_id: rhel9_64Guest
     os_label: "Red Hat Enterprise Linux 9 (64-bit)"
     cpus: 16
-    cores_per_socket: 8
+    cores_per_socket: 1
     memory_mb: 65536
     hardware_version: vmx-20
     firmware: efi
@@ -860,11 +965,12 @@ vms:
     cbt: random
     fast_boot: random
     tools_status: random
+    initramfs_virtio: true
     disks:
       - { size_gb: 500, controller: nvme, datastore: LocalDS_1, thin: true }
     nics:
-      - { network: prod, type: vmxnet3 }
-      - { network: nsx-overlay, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: dhcp }
+      - { network: nsx-overlay, type: vmxnet3, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk]
 
@@ -902,7 +1008,7 @@ vms:
       - { size_gb: 200, controller: nvme, datastore: LocalDS_0, thin: true }
       - { size_gb: 200, controller: nvme, datastore: LocalDS_1, thin: true }
     nics:
-      - { network: prod, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk]
 
@@ -948,6 +1054,7 @@ vms:
     cbt: random
     fast_boot: random
     tools_status: random
+    initramfs_virtio: false   # golden image built before virtio landed in the initramfs; clones inherit the gap
     disks:
       - { size_gb: 60, controller: nvme, datastore: LocalDS_0, thin: true }
     nics:
@@ -972,6 +1079,7 @@ vms:
     cbt: random
     fast_boot: random
     tools_status: random
+    initramfs_virtio: true
     disks:
       - { size_gb: 60, controller: nvme, datastore: LocalDS_0, thin: true }
     nics:
@@ -1000,8 +1108,8 @@ vms:
     disks:
       - { size_gb: 40, controller: lsi-sas, datastore: LocalDS_2, thin: true }
     nics:
-      - { network: vm-network, sriov: true }   # WAN (SR-IOV virtual function)
-      - { network: prod, type: vmxnet3 }       # LAN
+      - { network: vm-network, sriov: true, ip_mode: static }   # WAN (SR-IOV virtual function)
+      - { network: prod, type: vmxnet3, ip_mode: static }       # LAN
     cdrom: null
     boot_order: [disk]
     snapshots:
@@ -1038,7 +1146,7 @@ vms:
       - { size_gb: 40, controller: nvme, datastore: LocalDS_0, thin: true }
       - { size_gb: 200, controller: nvme, datastore: LocalDS_1, thin: true }
     nics:
-      - { network: prod, type: vmxnet3 }
+      - { network: prod, type: vmxnet3, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk]
     snapshots:
@@ -1079,9 +1187,10 @@ vms:
     fast_boot: false
     tools_status: toolsOk
     disk_enable_uuid: false
+    initramfs_virtio: true
     disks:
       - { size_gb: 40, controller: lsi-sas, datastore: LocalDS_2, thin: true }
     nics:
-      - { network: vm-network, type: e1000 }
+      - { network: vm-network, type: e1000, ip_mode: dhcp }
     cdrom: null
     boot_order: [disk]

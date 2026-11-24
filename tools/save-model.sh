@@ -56,8 +56,20 @@ export GOVC_INSECURE=true
 # including the root folder and the ServiceInstance object, which the
 # loader needs to rebuild the folder tree. (Saving a subtree, e.g.
 # `-dc DC0 /`, omits the root folder, and a later `-load` serves an
-# empty inventory even though the objects load.) -f removes any previous
-# save in the directory first.
+# empty inventory even though the objects load.)
+#
+# Wipe the model directory first: `govc object.save -f` only
+# overwrites same-named files, it does NOT clear the directory — and
+# filenames embed MoRefs, which differ between vcsim runs (a fresh
+# vcsim numbers its objects from scratch). Saving a fresh build over
+# an older save without wiping leaves stale files behind, and the
+# loader loads them all: the next `-load` serves a mixed inventory
+# (duplicate VMs, missing VMs, stale property values — seen Nov 24,
+# 2026: 31 unique VMs instead of 34, winxp64-legacy back on
+# lsi-logic). The wipe is safe: the directory holds only the saved
+# model, rebuilt from the running vcsim below.
+rm -rf "$ENV_MODEL_DIR"
+mkdir -p "$ENV_MODEL_DIR"
 "$GOVC" object.save -f -d "$ENV_MODEL_DIR"
 # Dedupe: when the running vcsim was itself loaded from a model,
 # object.save writes most objects TWICE (same MoRef, adjacent

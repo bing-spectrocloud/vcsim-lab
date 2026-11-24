@@ -32,6 +32,27 @@ serves the parent chain back, so the live path (relative to the
 datacenter vm folder, "" for a VM directly under it) must match the
 declared `folder:` path. Skipped when the live summary has no folder
 value (None — the parent chain could not be read).
+
+CPU topology (cores_per_socket) and CPU/memory reservations are core
+checks: vcsim serves numCoresPerSocket and both allocations back. The
+expected memory reservation follows the GPU rule (see
+config.expected_memory_reservation_mb): passthrough/dynamic GPU VMs
+must show a full reservation (memory locked to max).
+
+Disk controller types are checked per disk, paired by position (the
+summary orders disks by label number, matching the declaration order).
+One exception is best-effort: vcsim serves NVMe controllers back as
+the base VirtualController, so an NVMe disk's live controller reads
+"unknown" — that warns instead of failing, while any other kind
+reading "unknown" fails.
+
+The declared-only migration facts (initramfs virtio state,
+consolidation need, per-NIC IP modes) are checked against the live
+extraConfig values the builder stamps: a present-but-wrong value is a
+failure, a missing key (VM built before the feature) is a warning —
+the same pattern as the disk layout. Manual MACs are live state
+(addressType="manual" + macAddress), so a declared MAC that does not
+match live is a failure.
 """
 
 from __future__ import annotations
@@ -47,6 +68,7 @@ from .config import (
     VCenterConfig,
     VmSpec,
     disk_layout_extra_config,
+    expected_memory_reservation_mb,
     resolve_random_assignments,
 )
 from .query import summarize_lab
@@ -98,6 +120,32 @@ def verify_vm(
     _check("power", assigned.power_state, live["power"], failures, warnings)
     _check("boot_order", spec.boot_order, live["boot_order"], failures, warnings)
     _check("template", spec.template, live.get("template", False), failures, warnings)
+    # CPU topology is core: vcsim serves numCoresPerSocket back.
+    # Skipped when the live summary has no value (older fixtures).
+    if live.get("cores_per_socket") is not None:
+        _check("cores_per_socket", spec.cores_per_socket, live["cores_per_socket"], failures, warnings)
+    # CPU / memory reservations are core when the lab declares them
+    # (live settings, served back by vcsim). The expected memory
+    # reservation follows the GPU rule: passthrough/dynamic GPU VMs
+    # must show a full reservation (memory locked to max). Skipped
+    # when the live summary has no value (older fixtures).
+    if spec.cpu_reservation_mhz is not None and live.get("cpu_reservation_mhz") is not None:
+        _check(
+            "cpu_reservation_mhz",
+            spec.cpu_reservation_mhz,
+            live["cpu_reservation_mhz"],
+            failures,
+            warnings,
+        )
+    expected_mem_res = expected_memory_reservation_mb(spec)
+    if expected_mem_res is not None and live.get("memory_reservation_mb") is not None:
+        _check(
+            "memory_reservation_mb",
+            expected_mem_res,
+            live["memory_reservation_mb"],
+            failures,
+            warnings,
+        )
     # Folder path is core: vcsim creates nested folders and serves the
     # parent chain back. Skipped when the live summary has no folder
     # value (None — the chain could not be read, not "root").
@@ -182,6 +230,81 @@ def verify_vm(
         failures,
         warnings,
     )
+    # Disk controller types, paired by position: the summary orders
+    # disks by label number, matching the declaration order, so the
+    # boot disk (position 0) is checked against the declared boot
+    # controller specifically — a multiset comparison would miss a
+    # boot/data controller swap. Skipped when the live disks carry no
+    # controller field (older fixtures). One exception is best-effort:
+    # vcsim serves NVMe controllers back as the base VirtualController,
+    # so an NVMe disk's live controller reads "unknown" — that warns
+    # (once per VM) instead of failing; any other kind reading
+    # "unknown" is a failure.
+    if live["disks"] and all("controller" in d for d in live["disks"]):
+        nvme_degraded = False
+        for i, (declared_disk, live_disk) in enumerate(zip(spec.disks, live["disks"])):
+            live_kind = live_disk["controller"]
+            if live_kind == "unknown" and declared_disk.controller == "nvme":
+                nvme_degraded = True
+                continue
+            _check(
+                f"disk {i + 1} controller",
+                declared_disk.controller,
+                live_kind,
+                failures,
+                warnings,
+            )
+        if nvme_degraded:
+            warnings.append(
+                "disk controller: NVMe disk(s) read back 'unknown' — vcsim "
+                "serves NVMe controllers as the base VirtualController "
+                "(declared-only for NVMe; other kinds are checked live)"
+            )
+    # Initramfs virtio state and consolidation need are declared-only
+    # facts stamped into extraConfig: a present-but-wrong live value
+    # is a failure, a missing key (VM built before the feature) is a
+    # warning — the same pattern as the disk layout. Initramfs is only
+    # checked when the VM declares it (None = never inventoried);
+    # consolidation is always stamped, so it is always checked.
+    # A summary that predates these fields carries no key at all and
+    # skips the check; a key present with None means the live VM
+    # lacks the extraConfig stamp (built before the feature) and
+    # warns. summarize_vm always includes both keys, so live runs
+    # never take the skip branch.
+    if spec.initramfs_virtio is not None and "initramfs_virtio" in live:
+        if live["initramfs_virtio"] is None:
+            warnings.append(
+                "initramfs_virtio: declared "
+                f"{spec.initramfs_virtio!r} but the live VM carries no "
+                "lab.initramfsVirtio extraConfig (declared-only)"
+            )
+        else:
+            _check(
+                "initramfs_virtio",
+                spec.initramfs_virtio,
+                live["initramfs_virtio"],
+                failures,
+                warnings,
+            )
+    if "consolidation_needed" in live:
+        if live["consolidation_needed"] is None:
+            # Only a declared-true VM warns on a missing key: a
+            # default-false VM built before the feature has nothing
+            # to confirm.
+            if spec.consolidation_needed:
+                warnings.append(
+                    "consolidation_needed: declared True but the live VM "
+                    "carries no lab.consolidationNeeded extraConfig "
+                    "(declared-only)"
+                )
+        else:
+            _check(
+                "consolidation_needed",
+                spec.consolidation_needed,
+                live["consolidation_needed"],
+                failures,
+                warnings,
+            )
     # Disk layout (basic/dynamic): declared-only — vSphere has no
     # property for it — but VMs with dynamic disks carry the layout in
     # extraConfig (lab.diskLayout), so a present-but-wrong live value
@@ -209,6 +332,52 @@ def verify_vm(
             failures,
             warnings,
         )
+    # Per-NIC IP modes and manual MACs, matched by NIC index (the
+    # summary numbers NICs from their "Network adapter N" labels).
+    # Skipped when the live NICs carry no index (older fixtures) or
+    # the VM declares neither. A declared IP mode with no live key
+    # warns (VM built before the feature); a wrong live value fails.
+    # A declared MAC is live state, so a mismatch (or a generated
+    # addressType) fails outright.
+    live_nics_by_index = {
+        n["index"]: n for n in live["nics"] if "index" in n
+    }
+    if live_nics_by_index:
+        for i, nic in enumerate(spec.nics):
+            live_nic = live_nics_by_index.get(i)
+            if live_nic is None:
+                continue
+            if nic.ip_mode is not None and "ip_mode" in live_nic:
+                if live_nic["ip_mode"] is None:
+                    warnings.append(
+                        f"nic {i + 1} ip_mode: declared {nic.ip_mode!r} but "
+                        "the live VM carries no lab.nic"
+                        f"{i}.ipMode extraConfig (declared-only)"
+                    )
+                else:
+                    _check(
+                        f"nic {i + 1} ip_mode",
+                        nic.ip_mode,
+                        live_nic["ip_mode"],
+                        failures,
+                        warnings,
+                    )
+            if nic.mac is not None and "mac" in live_nic:
+                _check(
+                    f"nic {i + 1} mac",
+                    nic.mac,
+                    (live_nic.get("mac") or "").lower(),
+                    failures,
+                    warnings,
+                )
+                if "address_type" in live_nic:
+                    _check(
+                        f"nic {i + 1} address_type",
+                        "manual",
+                        live_nic.get("address_type"),
+                        failures,
+                        warnings,
+                    )
     _check("cdrom", spec.cdrom is not None, live["cdrom"], failures, warnings)
     _check("video_3d", spec.video_3d, live["video_3d"], failures, warnings)
     # Nested virt and extra devices are core: vcsim serves both back

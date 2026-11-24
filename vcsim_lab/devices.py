@@ -73,6 +73,8 @@ _CONTROLLER_CLASS = {
     "lsi-sas": vim.vm.device.VirtualLsiLogicSASController,
     "lsi-logic": vim.vm.device.VirtualLsiLogicController,
     "ahci": vim.vm.device.VirtualAHCIController,
+    "ide": vim.vm.device.VirtualIDEController,
+    "buslogic": vim.vm.device.VirtualBusLogicController,
 }
 
 _CONTROLLER_LABEL = {
@@ -81,25 +83,48 @@ _CONTROLLER_LABEL = {
     "lsi-sas": "LSI Logic SAS Controller",
     "lsi-logic": "LSI Logic Controller",
     "ahci": "SATA Controller",
+    "ide": "IDE Controller",
+    "buslogic": "BusLogic Controller",
 }
+
+# Live device class name (fully dotted, as pyVmomi reports it) -> the
+# lab's controller kind. Used to read a disk's controller type back
+# from the live inventory. The base VirtualController maps to
+# "unknown": vcsim serves NVMe controllers back as the base type, so
+# an NVMe boot disk's live controller is indistinguishable from any
+# other generic controller (verified live, govmomi v0.56.2 — see
+# README "vcsim vs real vCenter"). Every other kind keeps its class.
+_CONTROLLER_CLASS_TO_KIND = {cls.__name__: kind for kind, cls in _CONTROLLER_CLASS.items()}
+
+
+def controller_kind_for_class(class_name: str | None) -> str:
+    """The lab controller kind for a live controller class name, or
+    "unknown" when the class carries no kind information (the base
+    VirtualController vcsim serves NVMe controllers back as, or a
+    class the lab does not model)."""
+    if class_name is None:
+        return "unknown"
+    return _CONTROLLER_CLASS_TO_KIND.get(class_name, "unknown")
 
 
 def build_controller(kind: str, key: int) -> vim.vm.device.VirtualDeviceSpec:
     """Build a controller add-spec. SCSI controllers get bus sharing off
-    and hot-add enabled; NVMe/AHCI have no such settings."""
+    and hot-add enabled; NVMe/AHCI/IDE have no such settings. BusLogic
+    is a SCSI controller: vcsim rejects the create without sharedBus
+    ("Field sharedBus is not optional")."""
     cls = _CONTROLLER_CLASS[kind]
     ctrl = cls()
     ctrl.key = key
     ctrl.deviceInfo = _description(_CONTROLLER_LABEL[kind])
     ctrl.busNumber = 0
-    if kind in ("pvscsi", "lsi-sas", "lsi-logic"):
+    if kind in ("pvscsi", "lsi-sas", "lsi-logic", "buslogic"):
         ctrl.sharedBus = vim.vm.device.VirtualSCSIController.Sharing.noSharing
         ctrl.hotAddRemove = True
     return _device_spec(ctrl)
 
 
 def is_scsi_controller(kind: str) -> bool:
-    return kind in ("pvscsi", "lsi-sas", "lsi-logic")
+    return kind in ("pvscsi", "lsi-sas", "lsi-logic", "buslogic")
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +275,14 @@ def build_nic(
     card = _NIC_CLASS[nic.type]()
     card.key = key
     card.deviceInfo = _description(label, network_obj.name)
-    card.addressType = "generated"  # vCenter assigns the MAC
+    if nic.mac is not None:
+        # A manually assigned MAC: vCenter (and vcsim) serve
+        # addressType="manual" + the MAC back live. The loader
+        # validates the MAC is in vCenter's manual range.
+        card.addressType = "manual"
+        card.macAddress = nic.mac
+    else:
+        card.addressType = "generated"  # vCenter assigns the MAC
     card.wakeOnLanEnabled = True
     card.backing = _nic_backing(network_obj, network_type, opaque)
     card.connectable = _connect_info()

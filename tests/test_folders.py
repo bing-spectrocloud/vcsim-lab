@@ -54,6 +54,7 @@ EXPECTED_VM_FOLDERS = {
     "win2022-sql": "lab/Prod/DB",
     "win10-vdi": "lab/Prod/VDI",
     "win2019-fileserver": "lab/Prod",
+    "win2022-dc": "lab/Prod",
     "win2008r2-legacy": "lab/Lab/Legacy",
     "winxp64-legacy": "lab/Lab/Legacy",
     "Win2019_FileServer": "lab/Lab/Legacy",
@@ -69,6 +70,7 @@ EXPECTED_VM_FOLDERS = {
     "freebsd13-nas": "lab",
     "solaris11-db": "lab/Prod/DB",
     "centos8-legacy": "lab/Lab/Legacy",
+    "rhel7-legacy": "lab/Lab/Legacy",
     "kvm-nested-host": "lab/Lab",
     "ubuntu-k8s-node": "lab/Prod",
     "ubuntu-sriov-dpdk": "lab/Prod",
@@ -296,13 +298,13 @@ class TestLabFolderMatrix(unittest.TestCase):
             counts,
             {
                 "lab": 1,
-                "lab/Prod": 4,
+                "lab/Prod": 5,
                 "lab/Prod/Web": 4,
                 "lab/Prod/DB": 4,
                 "lab/Prod/VDI": 4,
                 "lab/Lab": 1,
                 "lab/Lab/GPU": 5,
-                "lab/Lab/Legacy": 4,
+                "lab/Lab/Legacy": 5,
                 "lab/Templates": 3,
                 "lab/Appliances": 2,
             },
@@ -318,7 +320,7 @@ class TestLabFolderMatrix(unittest.TestCase):
         by_folder: dict[str, list[str]] = {}
         for vm in lab.vms:
             by_folder.setdefault(vm.folder, []).append(vm.name)
-        self.assertEqual(len(by_folder["lab/Prod"]), 4)
+        self.assertEqual(len(by_folder["lab/Prod"]), 5)
         self.assertEqual(by_folder["lab"], ["freebsd13-nas"])
 
     def test_subtree_membership(self):
@@ -348,6 +350,7 @@ class TestLabFolderMatrix(unittest.TestCase):
                 "win11-amd-mxgpu",
                 "win11-secure",
                 "win2019-fileserver",
+                "win2022-dc",
                 "win2022-sql",
             ],
         )

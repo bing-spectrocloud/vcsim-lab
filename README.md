@@ -2,8 +2,8 @@
 
 Build varied vCenter inventories in [vcsim](https://github.com/vmware/govmomi)
 (the govmomi vSphere simulator) with plain Python + pyVmomi — the
-`default` environment has 32 VMs spanning Windows, Linux, BSD and
-Solaris, BIOS and EFI, NVMe/PVSCSI/LSI storage, standard / distributed /
+`default` environment has 34 VMs spanning Windows, Linux, BSD and
+Solaris, BIOS and EFI, NVMe/PVSCSI/LSI/AHCI/IDE/BusLogic storage, standard / distributed /
 NSX networks, TPM, Secure Boot, 3D video, NVIDIA and AMD GPUs
 (passthrough, dynamic and vGPU), three VM templates, two virtual
 appliances in a vApp, and VM snapshots (0, 1 or 2 per VM) — then query
@@ -18,10 +18,11 @@ lab and storage model — the endpoints stay the same, and you switch
 which environment they serve.
 
 Validated end to end against govmomi **v0.56.2** on 2026-11-24:
-full build 32 VMs / 114 steps / 0 failed, verify 0 failures
-(5 Secure Boot warnings + 28 tools-status warnings — both vcsim
-limitations, see below), and a save/load round-trip that restores
-all 32 VMs including all 16 snapshots.
+full build 34 VMs / 119 steps / 0 failed, verify 0 failures
+(5 Secure Boot warnings + 30 tools-status warnings + 18
+NVMe-controller warnings — all vcsim limitations, see below), and a
+save/load round-trip that restores all 34 VMs including all 16
+snapshots.
 
 ## Quickstart
 
@@ -59,9 +60,9 @@ for several) or `docker compose down`.
 
 ```
 environments/            one vCenter simulation per directory
-  default/               the full lab (32 VMs, port 8989)
+  default/               the full lab (34 VMs, port 8989)
     env.yaml             name, description, vcsim port, inventory flags
-    vms.yaml             the lab: 32 VMs, folders, pools, vApps, networks (single source of truth)
+    vms.yaml             the lab: 34 VMs, folders, pools, vApps, networks (single source of truth)
     storage.yaml         host storage model: arrays, LUNs, fabric HBAs, LUN -> datastore
   dev/                   small 3-VM environment (port 8990) — template for new environments
     env.yaml / vms.yaml / storage.yaml
@@ -133,15 +134,24 @@ host, 2 datastores) with 3 VMs — see "Multiple environments".
 | win2022-sql | Windows Server 2022 | 8 / 16 GB | EFI + TPM | PVSCSI 100G thin + 2× 500G eager | DVPG0 + DVPG1 | mirrored dynamic volume (SQLData); disk.EnableUUID on |
 | win10-vdi | Windows 10 | 4 / 8 GB | EFI + Secure Boot + TPM | NVMe 80G thin + 2× 100G thin | DVPG0 vmxnet3 | 3D video, 128 MB VRAM; striped dynamic volume (Scratch) |
 | win2019-fileserver | Windows Server 2019 | 4 / 8 GB | BIOS, vmx-19 | PVSCSI 100G thin + 2× 500G thin | DVPG0 vmxnet3 | spanned dynamic volume (FileShare) |
+| win2022-dc | Windows Server 2022 | 4 / 8 GB | EFI | AHCI 100G thin | DVPG0 + DVPG1 vmxnet3 | domain controller; static IP + manual MAC on the prod NIC |
+| win2008r2-legacy | Windows Server 2008 R2 | 2 / 4 GB | BIOS, vmx-19 | LSI Logic 60G thin | VM Network e1000 | legacy host |
+| winxp64-legacy | Windows XP Professional (64-bit) | 1 / 2 GB | BIOS, vmx-19 | BusLogic 40G thin | VM Network e1000 | legacy desktop, era-appropriate BusLogic boot disk |
+| Win2019_FileServer | Windows Server 2019 | 2 / 4 GB | BIOS, vmx-19 | LSI Logic 60G thin | VM Network e1000 | invalid Kubernetes name (uppercase + underscore) |
+| win10-legacy-desk | Windows 10 | 2 / 4 GB | BIOS, vmx-19 | LSI Logic 80G thin | VM Network e1000 | legacy devices (USB, serial + parallel, sound, floppy) |
 | ubuntu-gpu-llm | Ubuntu | 8 / 32 GB | EFI | NVMe 200G + 500G thin | DVPG0 vmxnet3 | GPU passthrough (T4) |
 | ubuntu-vgpu-vdi | Ubuntu | 4 / 16 GB | EFI | NVMe 100G thin | DVPG0 vmxnet3 | vGPU `nvidia_a100-40c` |
 | rhel9-ai-train | RHEL 9 | 16 / 64 GB | EFI + Secure Boot + TPM | NVMe 2× 500G thin | DVPG0 + NSX opaque | GPU dynamic (A100) |
 | debian12-web | Debian 12 | 2 / 4 GB | BIOS, vmx-19 | LSI SAS 40G thin | VM Network e1000 | PXE first: network > disk |
+| photon-container | VMware Photon OS | 2 / 4 GB | EFI | NVMe 50G thin | DVPG0 vmxnet3 | container host |
 | rhel9-db | RHEL 9 | 8 / 32 GB | BIOS | PVSCSI 80G + 500G eager + 200G | DVPG0 vmxnet3 | CD-ROM, 3 datastores; disk.EnableUUID on |
 | sles15-sap | SLES 15 | 8 / 32 GB | EFI + Secure Boot + TPM | NVMe 150G + 200G thin + 10G shared | DVPG0 vmxnet3 | CD-ROM first: cdrom > disk; shared quorum disk |
+| sap-hana-production-database-server-primary-001-eu-central-instance | SLES 15 | 48 / 512 GB | EFI | PVSCSI 3× 1024G thin | DVPG0 vmxnet3 | oversized HANA host, 67-char name |
 | freebsd13-nas | FreeBSD 13 | 2 / 4 GB | BIOS, vmx-19 | LSI Logic 60G + LSI SAS 200G + 200G RDM | VM Network e1000e | RDM data disk (physical compatibility) |
 | solaris11-db | Oracle Solaris 11 | 2 / 4 GB | BIOS, vmx-19 | LSI SAS 80G + 200G thin | VM Network e1000 | 1 snapshot (`baseline`), toolsOk declared |
 | centos8-legacy | CentOS 8 | 2 / 2 GB | BIOS, vmx-19 | LSI Logic 60G thick lazy + 100G thin | VM Network e1000 | boot disk > network; data disk independent-nonpersistent |
+| rhel7-legacy | RHEL 7 | 2 / 4 GB | BIOS, vmx-19 | IDE 40G thin | VM Network e1000 | IDE boot disk, no virtio in initramfs, static IP + manual MAC |
+| kvm-nested-host | Ubuntu | 4 / 16 GB | EFI | NVMe 100G thin | DVPG0 vmxnet3 | nested virtualization enabled (KVM host) |
 | ubuntu-k8s-node | Ubuntu | 4 / 8 GB | BIOS, hot-add | NVMe 100G + 100G thin | DVPG0 + DVPG1 | boot disk > network |
 | ubuntu-sriov-dpdk | Ubuntu | 4 / 8 GB | EFI | NVMe 100G + 200G thin | DVPG0 + DVPG1 SR-IOV | DPDK/NFV, dual SR-IOV virtual functions |
 | ubuntu-nvidia-a100-pt | Ubuntu | 16 / 64 GB | EFI | NVMe 500G thin | DVPG0 vmxnet3 | GPU passthrough, NVIDIA A100 80GB |
@@ -153,9 +163,15 @@ host, 2 datastores) with 3 VMs — see "Multiple environments".
 | rhel9-template | RHEL 9 | 2 / 4 GB | BIOS | NVMe 60G thin | DVPG0 vmxnet3 | template |
 | opnsense-fw | FreeBSD 13 (OPNsense) | 2 / 4 GB | BIOS, vmx-19 | LSI SAS 40G thin | VM Network SR-IOV + DVPG0 | appliance, vApp; SR-IOV WAN NIC |
 | truenas-storage | FreeBSD 13 (TrueNAS) | 4 / 8 GB | BIOS | NVMe 40G + 200G thin | DVPG0 vmxnet3 | appliance, vApp |
+| clean-rhel9 | RHEL 9 | 2 / 4 GB | BIOS, vmx-19 | LSI SAS 40G thin | VM Network e1000 | clean-room control VM: no blockers, no warnings |
 
 GPU VMs also get a full memory reservation and the Broadcom KB 334594
 extraConfig (`pciPassthru.use64bitMMIO=TRUE`, `pciPassthru.64bitMMIOSizeGB`).
+The full memory reservation (memory locked to max, non-expandable)
+applies to passthrough and dynamic GPU VMs only — vGPU VMs get none,
+since the guest shares the GPU rather than owning a device. Verified
+live: `verify.py` checks the reservation against the GPU rule as a
+core check (see "Migration dimensions" below).
 
 ### GPU vendors
 
@@ -215,19 +231,22 @@ container itself is created with `ResourcePool.CreateVApp` (a
 
 ### Firmware and disks
 
-The firmware mix is deliberately balanced: **16 BIOS / 16 EFI**. The
+The firmware mix is deliberately balanced: **17 BIOS / 17 EFI**. The
 BIOS side is the legacy and FreeBSD half of the lab (Debian, CentOS,
-FreeBSD, Solaris, both appliances, the database host, the k8s worker,
-two of the three templates, and the Windows Server 2019 file server);
-EFI is required where the VM has a vTPM or Secure Boot — the loader
+RHEL 7, FreeBSD, Solaris, both appliances, the database host, the k8s
+worker, two of the three templates, and the Windows Server 2019 file
+server); EFI is required where the VM has a vTPM or Secure Boot — the
+loader
 rejects TPM or Secure Boot on a BIOS VM — and for the Windows 11 VMs.
 The templates span both firmwares (Windows Server 2022 on EFI, Ubuntu
 and RHEL on BIOS), so cloning covers both boot modes.
 
-**16 of the 32 VMs have 2+ disks** (55 disks in total), spread across
-NVMe, PVSCSI, LSI SAS and LSI Logic controllers, thin and thick
-provisioning, and — for the multi-datastore VMs — the builder's
-cross-datastore directory pre-creation (see below).
+**16 of the 34 VMs have 2+ disks** (57 disks in total), spread across
+NVMe, PVSCSI, LSI SAS, LSI Logic, AHCI, IDE and BusLogic controllers,
+thin and thick provisioning, and — for the multi-datastore VMs — the
+builder's cross-datastore directory pre-creation (see below). All
+seven controller kinds serve as a boot disk somewhere in the lab (see
+"Migration dimensions").
 
 **Disk modes, RDMs and shared disks** exist so migration tooling has
 real shapes to check against: `disk_mode:` is `persistent` (the
@@ -293,7 +312,7 @@ failing, since the layout is declared-only by nature.
 ### Snapshots
 
 VMs declare snapshots in `vms.yaml` — the lab deliberately spans 0, 1
-and 2 snapshots per VM (5 VMs with 2, 6 with 1, 12 with none; 16
+and 2 snapshots per VM (5 VMs with 2, 6 with 1, 23 with none; 16
 snapshots in total):
 
 ```yaml
@@ -332,7 +351,8 @@ folder-subtree matching has a real hierarchy to work against:
 ```
 lab/                      freebsd13-nas
 ├── Prod/                 win11-secure, win2019-fileserver,
-│                         ubuntu-k8s-node, ubuntu-sriov-dpdk
+│                         win2022-dc, ubuntu-k8s-node,
+│                         ubuntu-sriov-dpdk
 │   ├── Web/              debian12-web, photon-container,
 │                         sles15-sap, clean-rhel9
 │   ├── DB/               win2022-sql, rhel9-db, solaris11-db,
@@ -344,7 +364,8 @@ lab/                      freebsd13-nas
 │                         ubuntu-nvidia-a100-pt, ubuntu-nvidia-h100-vgpu,
 │                         rhel9-amd-mi210-pt
 │   └── Legacy/           win2008r2-legacy, winxp64-legacy,
-│                         Win2019_FileServer, centos8-legacy
+│                         Win2019_FileServer, centos8-legacy,
+│                         rhel7-legacy
 ├── Templates/            win2022-template, ubuntu-2404-template, rhel9-template
 └── Appliances/           opnsense-fw, truenas-storage
 ```
@@ -365,6 +386,92 @@ first (`--remove-folders`), so a parent only comes down once its
 subfolders are gone. The appliance VMs show the two hierarchies are
 independent: they sit in the `lab/Appliances` folder *and* in the
 `lab-appliances` vApp resource pool.
+
+### Migration dimensions
+
+Five dimensions exist so a migration tool (preflight) has real shapes
+to check against — each one is either live state the simulator serves
+back or declared-only data stamped into extraConfig, and the lab is
+honest about which is which. The query tool shows every dimension in
+the per-VM summary, the API serves them in the per-VM summaries, and
+`verify.py` checks them (live values as core checks; declared-only
+values against the extraConfig stamp — a present-but-wrong value
+fails, a missing stamp warns).
+
+**Boot-disk controller type — live, except NVMe.** Each disk declares
+its controller (`controller:` in `vms.yaml`), and the query tool
+reports the boot disk's controller from the live device classes
+(`boot disk: pvscsi`). All seven kinds serve as a boot disk somewhere
+in the lab — NVMe (18 VMs), PVSCSI (4), LSI SAS (4), LSI Logic (5),
+AHCI (`win2022-dc`), IDE (`rhel7-legacy`), BusLogic
+(`winxp64-legacy`, era-appropriate for XP). Boot-disk driver failures
+are the most common reason a migrated VM won't start, so this is the
+dimension that matters most. One vcsim gap: NVMe controllers read
+back as the base `VirtualController`, so an NVMe boot disk's live
+controller reads `unknown` and only the declared kind says `nvme` —
+`verify.py` warns on that (best-effort) instead of failing. Any other
+kind reading `unknown` is a failure.
+
+**Linux initramfs virtio — declared-only.** Whether the guest
+initramfs carries the virtio modules (`virtio_blk`, `virtio_scsi`,
+`virtio_net`) the VM needs to boot from a virtio disk and NIC after
+migration is guest state vCenter cannot know, so it lives in the
+model as `initramfs_virtio: true | false` (Linux-only — the loader
+rejects it on Windows, FreeBSD and Solaris) and is stamped into
+extraConfig as `lab.initramfsVirtio` (TRUE/FALSE). 16 Linux VMs
+declare `true`, three declare `false` — `centos8-legacy`,
+`rhel7-legacy`, and the `ubuntu-2404-template` golden image (built
+before virtio landed in the initramfs; clones inherit the gap).
+Non-Linux VMs leave it unset.
+
+**Static IP / DHCP and manual MACs — mixed.** Per-NIC `ip_mode:
+static | dhcp` is guest config vSphere has no API property for, so it
+is declared-only: stamped into extraConfig per NIC as
+`lab.nic<N>.ipMode` (0-based — adapter 1 is `nic0`). 10 NICs are
+static (servers and both `opnsense-fw` NICs), 26 are DHCP, and 5
+carry no IP mode at all (the three templates and the two data-plane
+VFs on `ubuntu-sriov-dpdk`, which have no guest IP config). Manual
+MACs are the opposite: `mac: "00:50:56:xx:xx:xx"` on a NIC builds it
+with `addressType: manual`, and vcsim accepts the MAC on create and
+serves it back — live state, checked as a core check. Five VMs carry
+one (`win2022-sql`, `rhel9-db`, `debian12-web`, `win2022-dc`,
+`rhel7-legacy`). The loader validates the MAC is in vCenter's manual
+range (`00:50:56:00:00:00`–`00:50:56:3F:FF:FF`) and unique across the
+lab, and rejects a MAC on an SR-IOV NIC.
+
+**Snapshot consolidation needed — declared-only. Datastore free
+space — live but not controllable.** `vm.runtime.consolidationNeeded`
+is a real property, but vcsim always reports `false` and offers no
+way to set it, so the lab models it as declared per-VM
+`consolidation_needed: true | false` (default false), stamped into
+extraConfig as `lab.consolidationNeeded` (always TRUE/FALSE, like
+`disk.EnableUUID`). Two VMs declare `true` — `win11-secure` and
+`ubuntu-k8s-node`, both with 2 snapshots, the natural carriers. The
+query tool also reports the live runtime value
+(`consolidation_needed_live`), which is always `false` on vcsim.
+Datastore free space is live but not settable: every vcsim datastore
+reports a fixed 4 TiB capacity, and free space is capacity minus the
+disks created on it (thin disks consume their full declared size) —
+there is no flag or model option to vary it, so the lab cannot
+manufacture a nearly-full datastore. By declaration the lab is
+overcommitted on `LocalDS_1` (5824 GB declared against 4096 GiB of
+capacity), and after a full build it reads −1728 GiB free — vcsim
+does not clamp at zero. Preflight's free-space check is
+fixture-tested rather than lab-tested. See "vcsim vs real vCenter"
+below.
+
+**CPU topology and reservations — live.** `cores_per_socket` sets
+`numCoresPerSocket`, which vcsim honors and serves back, and the lab
+spans the shapes a migration tool must preserve: 8 vCPU as 1×8, 2×4,
+4×2 and 8×1, plus 1×4, 2×2 and 4×1 for 4 vCPU VMs. CPU and memory
+reservations are real settings (`cpu_reservation_mhz`,
+`memory_reservation_mb`) on four VMs — 2000 MHz on `win2022-sql`,
+1000 MHz on `rhel9-db`, 8192 MB on `sles15-sap`, 4096 MB on
+`win2019-fileserver` — and `verify.py` checks them as core checks. A
+memory reservation cannot exceed the VM's memory, and is rejected on
+passthrough/dynamic GPU VMs: those already get a full memory
+reservation (memory locked to max, non-expandable) from the GPU rule,
+and `verify.py` confirms it — vGPU VMs get no automatic reservation.
 
 ### Randomized VM attributes
 
@@ -776,6 +883,21 @@ storage model in `storage.yaml` declares that half instead, and
 `query_storage.py` reconciles the two. The StoragePod (`DC0_POD0`) is
 empty (capacity 0, no member datastores).
 
+**Datastore capacity is fixed at 4 TiB and free space is derived.**
+Every vcsim datastore reports a fixed 4 TiB capacity (type OTHER)
+regardless of the inventory flags, and free space is capacity minus
+the disks created on it — thin disks consume their full declared size
+(probed live: creating 3× 10 GB disks dropped `LocalDS_0` from 4096
+to 4066 GiB free). There is no flag or model option to vary either
+number, so the lab cannot manufacture a nearly-full datastore, and
+the lab's declared disk totals are overcommitted on `LocalDS_1`
+(5824 GB declared against 4096 GiB of capacity) — after a full build
+it reads **−1728 GiB free**, so vcsim does not even clamp at zero
+(`LocalDS_0` 962 GiB, `LocalDS_2` 252 GiB). `/api/datastores`
+serves the live numbers, but preflight's free-space check is
+fixture-tested rather than lab-tested — the lab does not fake live
+data it cannot produce.
+
 **Cross-datastore disks need their directories pre-created.**
 `CreateVM` fails with `FileNotFound` unless the VM's directory already
 exists on each *non-home* datastore (`FileManager.MakeDirectory`);
@@ -815,6 +937,19 @@ GPU device is present after the build, but vcsim serves its backing as
 the base `DeviceBackingInfo` — the `allowedDevice` list is lost, so the
 query tool reports it as `gpu=unknown`. Passthrough and vGPU backings
 keep their full detail.
+
+**NVMe controllers read back as the base type.** A VM created with a
+`VirtualNVMEController` serves the controller back as the base
+`VirtualController` — the class is lost, so the query tool cannot
+tell an NVMe controller from any other unrecognized one and reports
+the disk's controller as `unknown`. All other kinds (PVSCSI, LSI
+SAS, LSI Logic, AHCI, IDE, BusLogic) serve their real classes back
+and are checked live. The declared kind is still available — the
+query tool attaches it as `controller_declared` when the lab file is
+loaded — and `verify.py` warns once per NVMe VM instead of failing.
+BusLogic has its own quirk: the create spec must set `sharedBus`
+(the field is required, not optional), which `devices.build_controller`
+does.
 
 **Passthrough binds the SVGA adapter.** Each vcsim host reports 43 PCI
 devices, of which exactly one is display-class: the VMware SVGA II
@@ -872,7 +1007,7 @@ created. One gap: every tree node's `state` reads back `poweredOff`
 regardless of the VM's power state when the snapshot was taken, so the
 query tool reports the field but verify never checks it. Snapshots also
 survive a `govc object.save` / `-load` round-trip (all 16 restored with
-the 32 VMs).
+the 34 VMs).
 
 **vAppConfig is fully served.** `vAppConfig` on a VM (`VmConfigSpec`
 with `ProductSpec`/`PropertySpec` entries, operation `add`) is accepted
