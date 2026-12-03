@@ -870,3 +870,24 @@ the model dir before saving. Live-validated: fresh build 34 VMs /
 119 steps / 0 failed, verify 0 failures (5 Secure Boot + 30
 tools-status + 18 NVMe-controller warnings, all vcsim limits);
 save/load round-trip verified (34 VMs, 16 snapshots, 0 failures).
+
+## 29. Deploy directly to Render, no Docker Hub (2026-12-02)
+
+Bing: "update nutanix-lab and vcsim-lab, so the workflow goes
+directly to render, without going through docker hub". Both labs
+switched together. `render.yaml` now declares `runtime: docker`
+with `dockerfilePath: ./Dockerfile` (the `image:` block is gone),
+so Render pulls the repo and builds the Dockerfile itself. The
+workflow shrank to a single step — POST the `RENDER_DEPLOY_HOOK`
+secret; unset, it fails loudly with setup instructions (secret
+checked in shell, never in an `if:`). No Docker Hub secrets,
+login, build, or push remain. README CI/CD section updated; the
+new workflow contents are prepared for the GitHub web UI (the
+connector cannot push workflow files), same filename
+(`.github/workflows/docker-publish.yml`). Migration note: an
+existing image-runtime Render service cannot be converted in
+place — the service must be recreated from the Blueprint, the
+dashboard-set env vars (VCSIM_USERNAME / VCSIM_PASSWORD) re-entered,
+and the new service's deploy hook replaces `RENDER_DEPLOY_HOOK`.
+The Dockerfile / entrypoint are unchanged, so local docker runs
+and the lab itself behave exactly as before.

@@ -72,9 +72,9 @@ requirements.txt         pyvmomi>=8.0, pyyaml>=6.0, fastapi, uvicorn, httpx
 PROMPTS.md               log of the prompts that built this project
 Dockerfile               vcsim + labs + API image (python:3.12-slim, vcsim binary)
 docker-entrypoint.sh     start one vcsim per environment (internal), build the labs, serve the API
-render.yaml              Render Blueprint: web service from the Docker Hub image
+render.yaml              Render Blueprint: web service Render builds from the Dockerfile
 .dockerignore            keep bin/, model/, caches out of the image
-.github/workflows/docker-publish.yml   push to main -> build -> Docker Hub -> Render
+.github/workflows/docker-publish.yml   push to main -> POST Render deploy hook (Render builds)
 
 vcsim_lab/
   config.py              YAML -> dataclasses + validation (guest IDs, hex PCI IDs, GPU vendor/model, vApp, disk layout); environments
@@ -1063,15 +1063,18 @@ should clear.
 
 ## CI/CD pipeline
 
-Every push to `main` rebuilds the container image and redeploys it:
+Every push to `main` redeploys the service directly on Render —
+Docker Hub is not involved:
 
 ```
 push to main
-  -> GitHub Actions (.github/workflows/docker-publish.yml)
-  -> docker build + push squarebing/vcsim-lab:latest (and :<sha>)
-  -> POST the Render deploy hook
-  -> Render pulls :latest and runs it
+  -> GitHub Actions (.github/workflows/docker-publish.yml, "Deploy to Render")
+  -> POST the Render deploy hook (the workflow's only step)
+  -> Render pulls the repo, builds the Dockerfile itself, deploys
 ```
+
+`render.yaml` declares the service with `runtime: docker`, so
+Render builds the image from the repo's `Dockerfile`.
 
 The image (`Dockerfile`, base `python:3.12-slim`) contains the vcsim
 binary plus the lab code. On start, `docker-entrypoint.sh` launches
@@ -1105,25 +1108,18 @@ clients still reach the sim over HTTPS at
 
 ### One-time setup
 
-1. **Docker Hub secrets** — in the GitHub repo, Settings -> Secrets and
-   variables -> Actions, add:
-   - `DOCKERHUB_USERNAME` — `squarebing`
-   - `DOCKERHUB_TOKEN` — a Docker Hub access token (Docker Hub ->
-     Account Settings -> Personal Access Tokens). Without these the
-     workflow fails loudly with setup instructions; it never silently
-     skips the publish.
-2. **Render service** — push once so Actions publishes the image, then
-   in the Render Dashboard: New -> Blueprint -> connect
-   `squarebing/vcsim-lab`. Render reads `render.yaml` (free plan, web
-   service from the prebuilt image) and prompts for `VCSIM_USERNAME`
-   and `VCSIM_PASSWORD`. Set strong credentials — the service is
-   public, and the defaults are `user` / `pass`.
-3. **Deploy hook** — in the Render service, Settings -> Deploy Hook,
+1. **Render service** — in the Render Dashboard: New -> Blueprint ->
+   connect `squarebing/vcsim-lab`. Render reads `render.yaml` (free
+   plan, web service Render builds from the repo's `Dockerfile`) and
+   prompts for `VCSIM_USERNAME` and `VCSIM_PASSWORD`. Set strong
+   credentials — the service is public, and the defaults are
+   `user` / `pass`.
+2. **Deploy hook** — in the Render service, Settings -> Deploy Hook,
    copy the URL and add it as the `RENDER_DEPLOY_HOOK` GitHub repo
-   secret. Until then the workflow still publishes the image and skips
-   the Render step with a notice. (Deploys come only from the hook:
-   `autoDeploy` is off in `render.yaml`, so a repo push can't race the
-   image publish.)
+   secret. Without it the workflow fails loudly with setup
+   instructions; it never silently skips the deploy. (Deploys come
+   only from the hook: `autoDeploy` is off in `render.yaml`, so a
+   repo push alone doesn't deploy — the workflow is the trigger.)
 
 ### Free-plan caveats
 
