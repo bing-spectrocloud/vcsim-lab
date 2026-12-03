@@ -1,24 +1,21 @@
-# Build the vcsim-lab image, push it to Docker Hub, and trigger a Render
-# deploy — on every push to main (or manually via workflow_dispatch).
-# Docs-only pushes (**.md, docs/**) are skipped: the image doesn't
-# change, so there's nothing to rebuild or redeploy. Superseded runs
-# on the same ref are cancelled, so only the latest commit's image
-# gets built and deployed.
+# Deploy to Render — on every push to main (or manually via
+# workflow_dispatch). There is no Docker Hub step: the Render
+# service is a Docker-runtime service that Render builds itself
+# from this repo's Dockerfile (see render.yaml), so this workflow's
+# only job is to POST the service's deploy hook. Render then pulls
+# the latest main, builds the image itself, and deploys it.
+# Docs-only pushes (**.md, docs/**) are skipped: nothing about the
+# service changes. Superseded runs on the same ref are cancelled.
 #
-# Required repository secrets (GitHub -> repo -> Settings -> Secrets and
-# variables -> Actions):
-#   DOCKERHUB_USERNAME  Docker Hub username (squarebing)
-#   DOCKERHUB_TOKEN     Docker Hub access token (Docker Hub -> Account
-#                       Settings -> Personal Access Tokens)
-# Optional:
+# Required repository secret (GitHub -> repo -> Settings -> Secrets
+# and variables -> Actions):
 #   RENDER_DEPLOY_HOOK  Render deploy hook URL for the vcsim-lab service
-#                       (Render Dashboard -> service -> Settings -> Deploy
-#                       Hook). When unset, the image is still published and
-#                       the Render step is skipped with a notice.
-#
-# The image is tagged :latest and :<commit-sha>. Render pulls :latest when
-# the deploy hook fires. See README "CI/CD pipeline" for the full setup.
-name: Build and publish Docker image
+#                       (Render Dashboard -> service -> Settings ->
+#                       Deploy Hook). When unset, the workflow fails
+#                       loudly with setup instructions — a deploy
+#                       that silently never happens is worse than a
+#                       red run.
+name: Deploy to Render
 
 on:
   push:
@@ -33,75 +30,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-push:
-    name: Build, push to Docker Hub, deploy to Render
+  deploy:
+    name: Trigger Render deploy
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: write # for the build cache (type=gha)
     steps:
-      - name: Check out the repo
-        uses: actions/checkout@v4
-
-      - name: Check Docker Hub secrets
-        env:
-          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
-          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: |
-          if [ -z "$DH_USER" ] || [ -z "$DH_TOKEN" ]; then
-            {
-              echo "## Docker Hub secrets missing"
-              echo ""
-              echo "This workflow cannot publish without two repository secrets:"
-              echo ""
-              echo "- \`DOCKERHUB_USERNAME\` — your Docker Hub username"
-              echo "- \`DOCKERHUB_TOKEN\` — a Docker Hub access token (Docker Hub -> Account Settings -> Personal Access Tokens)"
-              echo ""
-              echo "Add them under GitHub -> repo -> Settings -> Secrets and variables -> Actions, then re-run this workflow."
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::DOCKERHUB_USERNAME and/or DOCKERHUB_TOKEN secrets are not set. See the job summary for setup instructions."
-            exit 1
-          fi
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Build and push the image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/vcsim-lab:latest
-            ${{ secrets.DOCKERHUB_USERNAME }}/vcsim-lab:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      # NOTE: GitHub does not allow the `secrets` context in `if`
-      # conditionals (the parser rejects it with "Unrecognized
-      # named-value: 'secrets'"), so the hook check happens in shell
-      # instead of a step `if`.
-      - name: Trigger Render deploy (if configured)
+      - name: Trigger Render deploy
         env:
           RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
         run: |
           if [ -z "$RENDER_DEPLOY_HOOK" ]; then
             {
-              echo "## Render deploy skipped"
+              echo "## RENDER_DEPLOY_HOOK secret missing"
               echo ""
-              echo "The image was pushed to Docker Hub, but no Render deploy was triggered: \`RENDER_DEPLOY_HOOK\` is not set as a repository secret."
+              echo "This workflow deploys by POSTing the Render service's deploy hook,"
+              echo "but the `RENDER_DEPLOY_HOOK` repository secret is not set."
               echo ""
-              echo "To wire it up: Render Dashboard -> your vcsim-lab service -> Settings -> Deploy Hook -> copy the URL, then add it as the \`RENDER_DEPLOY_HOOK\` secret under GitHub -> repo -> Settings -> Secrets and variables -> Actions."
+              echo "Add it under GitHub -> repo -> Settings -> Secrets and variables ->"
+              echo "Actions, with the Deploy Hook URL from the Render Dashboard"
+              echo "(vcsim-lab service -> Settings -> Deploy Hook), then re-run this workflow."
             } >> "$GITHUB_STEP_SUMMARY"
-            echo "::notice::RENDER_DEPLOY_HOOK is not set — skipping the Render deploy step."
-            exit 0
+            echo "::error::RENDER_DEPLOY_HOOK secret is not set. See the job summary for setup instructions."
+            exit 1
           fi
           curl -fsS -X POST "$RENDER_DEPLOY_HOOK"
-          echo "Render deploy triggered."
+          echo "Render deploy triggered for squarebing/vcsim-lab@$GITHUB_SHA — Render builds the Dockerfile itself; watch the service's Events tab for the result." >> "$GITHUB_STEP_SUMMARY"
