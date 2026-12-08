@@ -61,7 +61,7 @@ for several) or `docker compose down`.
 ```
 environments/            one vCenter simulation per directory
   default/               the full lab (34 VMs, port 8989)
-    env.yaml             name, description, vcsim port, inventory flags
+    env.yaml             name, description, vcsim port, inventory flags, vCenter version
     vms.yaml             the lab: 34 VMs, folders, pools, vApps, networks (single source of truth)
     storage.yaml         host storage model: arrays, LUNs, fabric HBAs, LUN -> datastore
   dev/                   small 3-VM environment (port 8990) — template for new environments
@@ -70,10 +70,10 @@ docker-compose.yml       vcsim + labs + API container (builds the project image)
 requirements.txt         pyvmomi>=8.0, pyyaml>=6.0, fastapi, uvicorn, httpx
 .env.example             VC_HOST/USER/PASSWORD, VC_INSECURE, VCSIM_VERSION, VCSIM_ENVS, API_HOST/PORT
 PROMPTS.md               log of the prompts that built this project
-Dockerfile               vcsim + labs + API image (python:3.12-slim, vcsim binary)
-docker-entrypoint.sh     start one vcsim per environment (internal), build the labs, serve the API
+Dockerfile               vcsim + labs + API image (python:3.12-slim, vcsim + govc binaries); builds every env's saved model
+docker-entrypoint.sh     start one vcsim per environment (internal) from its saved model, serve the API
 render.yaml              Render Blueprint: web service Render builds from the Dockerfile
-.dockerignore            keep bin/, model/, caches out of the image
+.dockerignore            keep bin/, local model/, caches out of the image (the image builds its own models)
 .github/workflows/docker-publish.yml   push to main -> POST Render deploy hook (Render builds)
 
 vcsim_lab/
@@ -85,6 +85,7 @@ vcsim_lab/
   query.py               reference read path: summarize one/all VMs (templates, vApps)
   storage.py             storage model (YAML -> dataclasses) + live reconciliation
   verify.py              live lab vs vms.yaml (core checks fail, best-effort warn)
+  model.py               finish a saved model: stamp the vCenter version, add host storage systems
   teardown.py            delete the lab VMs (and folders / pools / vApps on request)
   api.py                 inventory API (FastAPI): /api/* + reverse proxy to vcsim; environment registry + switching
 
@@ -96,11 +97,13 @@ scripts/
   teardown_lab.py        [--env NAME] delete the lab VMs
   serve_api.py           [--host HOST] [--port PORT] [--env-root DIR] [--active-env NAME]
   env_info.py            --list | --env NAME (shell helper: env.yaml details for scripts/entrypoint)
+  finish_model.py        [--env NAME] [--model-dir DIR] stamp vcsim.version + add host storage systems (save-model.sh runs it)
 
 tools/
   start-vcsim-binary.sh  download + run the vcsim binary (no Docker) [--env NAME]
   stop-vcsim-binary.sh   [--env NAME | --all]
-  save-model.sh          govc object.save -> ./model/<env> for fast restarts (vcsim -load) [--env NAME]
+  save-model.sh          govc object.save -> ./model/<env> for fast restarts (vcsim -load), then finish_model.py [--env NAME]
+  build-models.sh        fresh vcsim + build_lab + save-model for each environment -> ./model/<env> [--env NAME ...] (the image build runs it)
 
 tests/test_specs.py      20 offline tests (VM planner/builder)
 tests/test_storage.py    23 offline tests (storage model + reconcile)
@@ -113,7 +116,8 @@ tests/test_environments.py 19 offline tests (environment discovery, validation, 
 tests/test_api.py        38 offline tests (API routes, filters, errors, environment switching, proxy forwarding)
 tests/test_snapshots.py  31 offline tests (snapshots, Solaris guest ID, toolsOk spread, verify)
 tests/test_folders.py    41 offline tests (folder paths, nested hierarchy, recursive creation, verify)
-                         run all: pytest tests/ -q (261 tests, no vCenter needed)
+tests/test_model.py      17 offline tests (vcsim.version, version stamping, host storage systems)
+                         run all: pytest tests/ -q (394 tests, no vCenter needed)
 ```
 
 ## The lab
@@ -549,11 +553,14 @@ environments/<name>/
   storage.yaml   that environment's storage model
 ```
 
-`env.yaml` holds the port and the vcsim inventory flags (`api_version`,
+`env.yaml` holds the port, the vcsim inventory flags (`api_version`,
 `datacenters`, `clusters`, `hosts`, `standalone_hosts`, `datastores`,
-`pods`, `portgroups`, `nsx`, `pools`) so environments can have
-different shapes; every flag is optional and defaults to the
-`default` lab's values. The `name` must match the directory name, and
+`pods`, `portgroups`, `nsx`, `pools`) and the vCenter `version` the
+environment reports (see "vCenter version"), so environments can have
+different shapes and versions; every key is optional and defaults to
+the `default` lab's values. The container serves each environment from
+a saved model built from these files at image build (see "Save / load
+the model"), so they stay the only thing to edit. The `name` must match the directory name, and
 ports must be unique across environments — both are validated on load
 (`config.list_environments` fails fast on a duplicate port).
 Credentials are **not** in `env.yaml`: they come from
@@ -819,21 +826,127 @@ full `vAppConfig` back reliably.
 
 ## Save / load the model
 
+The container does not build the labs at boot any more. **The Docker
+image build builds every environment's lab once and saves it to
+`model/<env>`; the container starts each vcsim with `-load
+model/<env>`.** A boot only loads the saved lab, and the lab reports
+the vCenter version from `env.yaml` (see "vCenter version" below).
+
+```
+docker build (Render builds the same way)
+  tools/build-models.sh          for every environment in environments/:
+    vcsim <env.yaml flags>         a fresh vcsim on the env's port
+    scripts/build_lab.py --env     build the lab from vms.yaml
+    tools/save-model.sh --env      govc object.save -> model/<env>, then
+      scripts/finish_model.py        stamp vcsim.version, add host storage systems
+docker run
+  docker-entrypoint.sh           vcsim -load model/<env> -tls=false ... (no build)
+```
+
+**The environment configuration stays the only source of truth.**
+The models are generated from `env.yaml`, `vms.yaml` and
+`storage.yaml` on every image build and are never committed
+(`model/` is in `.gitignore` and `.dockerignore`, so a local model
+never leaks into an image either). Editing an environment, or adding
+one, needs no extra step: the next deploy rebuilds every model from
+the current files. That holds for `default`, `dev` and any new
+environment alike — `tools/build-models.sh` discovers them the same way
+the entrypoint does. A model built from a broken `vms.yaml` fails the
+image build, so a bad config never deploys.
+
+Locally, the same scripts:
+
 ```bash
-tools/save-model.sh            # govc object.save -> ./model/default (downloads govc once)
+tools/build-models.sh                # every environment (stop running labs first: same ports)
+tools/build-models.sh --env dev      # just one
+tools/start-vcsim-binary.sh --env dev   # auto-loads ./model/dev when present
+```
+
+or, from a lab you built yourself with `start-vcsim-binary.sh` +
+`build_lab.py`:
+
+```bash
+tools/save-model.sh            # govc object.save -> ./model/default (govc on PATH, else downloaded once)
 tools/save-model.sh --env dev  # -> ./model/dev
 tools/stop-vcsim-binary.sh && tools/start-vcsim-binary.sh   # auto-loads ./model/default
 ```
 
-The start script picks up `./model/<env>` automatically when present;
-for Docker, uncomment the volume + `-load` command in
-`docker-compose.yml`.
+`save-model.sh` always finishes the model with `scripts/finish_model.py`,
+which adds what `govc object.save` leaves out (`vcsim_lab/model.py`):
+
+- **The vCenter version.** vcsim reports vCenter 6.5.0 whatever
+  `-api-version` says, and `-load` takes `AboutInfo` from the saved
+  ServiceInstance — so `version`, the version in `fullName`, and
+  `licenseProductVersion` are rewritten there from `vcsim.version`.
+  The API version and build are kept as saved, and so is the
+  `(govmomi simulator)` marker in `fullName` that clients use to spot
+  a simulator. Only the `<about>` block is touched.
+- **The host storage systems.** `object.save` does not save the
+  `HostStorageSystem` objects, so after `-load` every
+  `host.configManager.storageSystem` points at nothing: `govc
+  host.storage.info` fails and the multipath, topology and
+  software-iSCSI data disappear from `query_storage.py`. Each saved
+  host's `config.storageDevice` / `config.fileSystemVolume` carry the
+  same data, so one `HostStorageSystem` per host is written from them
+  (file prefix `9…`, so it loads after its host).
+
+Saved vs freshly built, compared on 2026-12-08 against govmomi v0.56.2
+(`query_lab.py --json`, `--inventory` and `query_storage.py --json`
+on both, both environments):
+
+| | Saved model (`-load`) | Fresh build |
+|---|---|---|
+| VMs, devices, folders, pools, vApps, networks, datastores | identical | identical |
+| Host storage (HBAs, LUNs, multipath, topology, iSCSI flag) | identical (after `finish_model.py`) | — |
+| `verify_lab.py` | 0 failures (default: the same 53 vcsim-limit warnings) | 0 failures |
+| vCenter version | `vcsim.version` (8.0.3) | 6.5.0 |
+| VM → host placement | fixed at image build | vcsim picks a host per build, so it differs between builds |
+| Snapshot creation times | the image build's | the build's |
+| Datastore URLs | new temp dir per start | new temp dir per start |
+
+Two notes on the `-load` path:
+
+- **Credentials are not in the model.** The image build uses
+  throwaway credentials; `-load` takes the login from vcsim's own
+  `-username` / `-password`, so `VCSIM_USERNAME` / `VCSIM_PASSWORD`
+  apply exactly as before (checked: the build-time user is refused).
+- `VCSIM_BUILD_AT_BOOT=1` on the container skips the saved models and
+  builds the labs at boot the old way (vcsim then reports 6.5.0) — an
+  escape hatch, not the normal path.
+
 Saving must capture the *whole* ServiceContent (no `-dc`, no path) — a
 subtree save omits the root folder and a later `-load` serves an empty
-inventory even though the objects load. The start script runs vcsim from a
+inventory even though the objects load. The scripts run vcsim from a
 scratch working directory because the `-load` path creates the datastore
 backing directories (`DC0-LocalDS_*`) in its cwd and refuses to start if
 they already exist there.
+
+### vCenter version
+
+Each environment's `env.yaml` sets the vCenter version it reports:
+
+```yaml
+vcsim:
+  api_version: "8.0.3"   # -api-version: the API version clients negotiate
+  version: "8.0.3"       # AboutInfo.version: the vCenter version (default 8.0.3)
+```
+
+`version` must look like `8.0.3`. It is the one key under `vcsim:`
+that is not a vcsim flag: govmomi v0.56.2 has no flag for the product
+version (vcsim always reports 6.5.0), so it is stamped into the saved
+model instead — which is why it only applies to a lab loaded from a
+model, not to a vcsim you start and build by hand. `govc about` (or
+`si.content.about` in pyVmomi) against the deployed lab shows it:
+
+```
+FullName:     VMware vCenter Server 8.0.3 build-5973321 (govmomi simulator)
+Version:      8.0.3
+API version:  8.0.3
+```
+
+When a govmomi release adds vcsim's `-version` flag (it is on govmomi's
+main branch, not yet released), `version` can become a plain flag and
+the stamping can go.
 
 ## vcsim vs real vCenter
 
@@ -1077,12 +1190,14 @@ push to main
 Render builds the image from the repo's `Dockerfile`.
 
 The image (`Dockerfile`, base `python:3.12-slim`) contains the vcsim
-binary plus the lab code. On start, `docker-entrypoint.sh` launches
+and govc binaries, the lab code, and every environment's saved model:
+the image build runs `tools/build-models.sh`, which builds each lab
+from its `env.yaml` / `vms.yaml` and saves it to `model/<env>` (see
+"Save / load the model"). On start, `docker-entrypoint.sh` launches
 one vcsim per environment in `environments/` — each on its internal
 port from `env.yaml` (`127.0.0.1:8989` for `default`, `127.0.0.1:8990`
-for `dev`), with that environment's inventory flags — waits for each
-SDK endpoint to answer, runs `scripts/build_lab.py --env <name>` so
-each lab exists, then serves the inventory API on
+for `dev`), loaded from its saved model (`-load model/<env>`) — waits
+for each SDK endpoint to answer, then serves the inventory API on
 `0.0.0.0:${PORT:-8000}` (Render injects `$PORT`) — the API is the
 front door, reverse-proxying `/sdk` and everything else to the active
 environment's vcsim (see "Inventory API"). `VCSIM_ENVS`
@@ -1125,16 +1240,15 @@ clients still reach the sim over HTTPS at
 
 - Free web services **spin down after 15 minutes without traffic**
   and take about a minute to wake on the next request. The simulator
-  is in-memory, so every wake rebuilds the labs from scratch (the
-  entrypoint runs `build_lab.py --env <name>` for each environment on
-  start) — anything created interactively in the sim is lost on
-  spin-down.
+  is in-memory, so every wake reloads the labs from the image's saved
+  models — anything created interactively in the sim is lost on
+  spin-down. Building the labs moved to the image build, so a deploy
+  takes longer and a wake does not rebuild anything.
 - Free instances are capped at 750 instance-hours per workspace per
   month, so one always-on service nearly exhausts the budget.
 - There is a health-check endpoint now: `GET /api/health` answers 200
   when the API can reach the active environment's vcsim and 503 when
   it cannot, and reports every environment's status — so it can be
   used as Render's health check path. Note the port only starts
-  listening once the labs are built (~10 s after the container starts
-  for the two shipped environments), because the entrypoint builds
-  the labs before serving the API.
+  listening once every environment's vcsim has loaded its saved model,
+  because the entrypoint starts the vcsims before serving the API.

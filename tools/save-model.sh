@@ -4,8 +4,11 @@
 #
 #   tools/save-model.sh [--env default]
 #
-# Requires govc (downloaded once into ./bin if missing). The vcsim
-# instance for that environment must be running and the lab built.
+# Requires govc (the one on PATH, else downloaded once into ./bin). The
+# vcsim instance for that environment must be running and the lab built.
+# After saving, scripts/finish_model.py stamps the environment's vCenter
+# version (env.yaml vcsim.version) into the model and adds the host
+# storage systems govc object.save leaves out (see vcsim_lab.model).
 #
 # After saving, restart that environment's vcsim and it will pick the
 # model up (start script uses model/<env> automatically when present):
@@ -36,7 +39,8 @@ case "$ARCH" in
 esac
 
 BIN_DIR="bin"
-GOVC="$BIN_DIR/govc"
+GOVC="$(command -v govc || true)"
+[ -n "$GOVC" ] || GOVC="$BIN_DIR/govc"
 if [ ! -x "$GOVC" ]; then
   echo "downloading govc $VERSION for $OS/$ARCH ..."
   mkdir -p "$BIN_DIR"
@@ -49,7 +53,7 @@ fi
 
 # The environment's vcsim port, unless VC_PORT is set explicitly (same
 # override rule as the Python scripts — see vcenter_config_for_env).
-export GOVC_URL="https://${VC_USER:-user}:${VC_PASSWORD:-pass}@${VC_HOST:-127.0.0.1}:${VC_PORT:-${ENV_PORT}}/sdk"
+export GOVC_URL="${VC_SCHEME:-https}://${VC_USER:-user}:${VC_PASSWORD:-pass}@${VC_HOST:-127.0.0.1}:${VC_PORT:-${ENV_PORT}}/sdk"
 export GOVC_INSECURE=true
 
 # object.save with no PATH saves from ServiceContent: the whole inventory
@@ -95,4 +99,5 @@ for files in groups.values():
 if removed:
     print(f"removed {removed} duplicate object files (saved from a model-loaded vcsim)")
 PYEOF
+python3 scripts/finish_model.py --env "$ENV"
 echo "model saved to ./$ENV_MODEL_DIR ($(find "$ENV_MODEL_DIR" -type f | wc -l) files)"

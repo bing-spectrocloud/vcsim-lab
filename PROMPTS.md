@@ -891,3 +891,42 @@ dashboard-set env vars (VCSIM_USERNAME / VCSIM_PASSWORD) re-entered,
 and the new service's deploy hook replaces `RENDER_DEPLOY_HOOK`.
 The Dockerfile / entrypoint are unchanged, so local docker runs
 and the lab itself behave exactly as before.
+
+## 30. Report vCenter 8: saved models built at image build (2026-12-08)
+
+Bing: "For vcsim-lab, change the version to 8". vcsim (govmomi
+v0.56.2) always reports vCenter 6.5.0 in AboutInfo; `-api-version
+8.0.3` only changed the API version, and the release has no flag for
+the product version (vcsim's `-version` is on govmomi main, unreleased).
+`-load` takes AboutInfo from the saved model, so Bing chose the saved-
+model route, keeping env.yaml as the source of truth for both
+environments.
+
+- `env.yaml` `vcsim.version` (default "8.0.3", validated as X.Y.Z; not
+  a vcsim flag); `env_info.py` exports `ENV_VCENTER_VERSION`.
+- `tools/build-models.sh`: per environment, a fresh vcsim with the
+  env.yaml flags, `build_lab.py`, `save-model.sh`, stop. The Dockerfile
+  installs govc next to vcsim and runs it at image build; models are
+  never committed (`model/` stays ignored).
+- `save-model.sh` runs `scripts/finish_model.py` (`vcsim_lab/model.py`):
+  stamps `vcsim.version` into the saved `<about>` (version, fullName
+  version, licenseProductVersion; API version, build and the
+  "(govmomi simulator)" marker kept) and writes one HostStorageSystem
+  per host from its saved `config.storageDevice` /
+  `config.fileSystemVolume` — `object.save` skips those objects, and
+  without them `host.configManager.storageSystem` dangles after `-load`
+  (found in the round-trip: multipath, topology and the iSCSI flag
+  vanished). It also uses govc from PATH when there is one.
+- `docker-entrypoint.sh` starts each vcsim with `-load model/<env>` and
+  skips the boot-time build; `VCSIM_BUILD_AT_BOOT=1` restores it.
+
+Validated live (v0.56.2): both models build (default 34 VMs / 119 steps
+/ 0 failed; dev 3 / 8 / 0); loaded vs fresh compared with
+`query_lab.py --json`, `--inventory` and `query_storage.py --json` —
+identical except VM → host placement (vcsim picks per build), snapshot
+times and temp datastore URLs; `verify_lab.py` on the loaded labs 0
+failures (default 53 vcsim-limit warnings, as before); `govc about`
+shows 8.0.3 / API 8.0.3; `govc host.storage.info` works after `-load`;
+runtime credentials apply to a loaded model, the build-time user is
+refused. 394 offline tests (17 new in tests/test_model.py).
+

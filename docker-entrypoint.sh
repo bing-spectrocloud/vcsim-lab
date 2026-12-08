@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# Container entrypoint: start one vcsim per environment, build each lab,
-# serve the API.
+# Container entrypoint: start one vcsim per environment, load (or
+# build) each lab, serve the API.
 #
 # 1. For each environment in environments/ (or VCSIM_ENVS, a
 #    comma-separated subset): vcsim starts in the background on its
-#    INTERNAL port (127.0.0.1:<env port>, -tls=false) with the
-#    inventory flags from environments/<env>/env.yaml.
-# 2. Once each SDK endpoint answers, scripts/build_lab.py --env <name>
-#    creates that environment's VMs.
+#    INTERNAL port (127.0.0.1:<env port>, -tls=false). When the image
+#    carries the environment's saved model (model/<env>, built from
+#    env.yaml + vms.yaml by tools/build-models.sh during docker build),
+#    vcsim starts with -load: the lab is already there and reports the
+#    env.yaml vcsim.version. Otherwise it starts with the env.yaml
+#    inventory flags and reports vCenter 6.5.0.
+# 2. Without a saved model (or with VCSIM_BUILD_AT_BOOT=1), once the
+#    SDK endpoint answers, scripts/build_lab.py --env <name> creates
+#    that environment's VMs.
 # 3. scripts/serve_api.py (uvicorn) serves the inventory API on
 #    0.0.0.0:${PORT:-8000} (Render injects $PORT). The API is the
 #    front door: it serves /api/* itself and reverse-proxies every
@@ -80,6 +85,14 @@ for ENV in $ENVS; do
   }
   eval "$ENV_INFO"
 
+  # The saved model from the image build, unless VCSIM_BUILD_AT_BOOT=1
+  # asks for the old boot-time build (vcsim then reports 6.5.0).
+  LOAD_ARGS=()
+  if [ "${VCSIM_BUILD_AT_BOOT:-0}" != "1" ] && [ -d "$ENV_MODEL_DIR" ] \
+      && [ -n "$(ls -A "$ENV_MODEL_DIR" 2>/dev/null)" ]; then
+    LOAD_ARGS=(-load "/app/$ENV_MODEL_DIR")
+  fi
+
   # Run vcsim from a scratch working directory, as
   # tools/start-vcsim-binary.sh does: vcsim creates datastore backing
   # directories (DC0-LocalDS_*) in its cwd and refuses to start if they
@@ -97,7 +110,7 @@ for ENV in $ENVS; do
     # solely through the API server's reverse proxy.
     # shellcheck disable=SC2086 — $ENV_VCSIM_FLAGS is a space-separated
     # flag list from env.yaml (validated by vcsim_lab.config).
-    exec vcsim \
+    exec vcsim "${LOAD_ARGS[@]}" \
       -l "127.0.0.1:${ENV_PORT}" \
       -tls=false \
       $ENV_VCSIM_FLAGS \
@@ -128,11 +141,15 @@ for ENV in $ENVS; do
     echo "timed out waiting for vcsim ($ENV) to answer on port ${ENV_PORT}" >&2
     exit 1
   fi
-  echo "vcsim ($ENV) is up; building its lab ..."
-  python scripts/build_lab.py --env "$ENV"
+  if [ "${#LOAD_ARGS[@]}" -gt 0 ]; then
+    echo "vcsim ($ENV) is up; loaded its lab from ./$ENV_MODEL_DIR (vCenter $ENV_VCENTER_VERSION)"
+  else
+    echo "vcsim ($ENV) is up; building its lab ..."
+    python scripts/build_lab.py --env "$ENV"
+  fi
 done
 
-echo "labs built; serving the inventory API on 0.0.0.0:${PORT} ..."
+echo "labs ready; serving the inventory API on 0.0.0.0:${PORT} ..."
 # uvicorn in the background, waited on (not exec'd, not foreground):
 # `wait` returns immediately when a trapped signal arrives, so the
 # TERM trap above fires promptly and cleanup() stops every process.

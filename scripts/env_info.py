@@ -15,6 +15,7 @@ cannot parse YAML, so they ask this helper:
             ENV_LAB=environments/dev/vms.yaml
             ENV_STORAGE=environments/dev/storage.yaml
             ENV_MODEL_DIR=model/dev
+            ENV_VCENTER_VERSION=8.0.3
         Values are shlex-quoted, so eval is safe (the flag list
         contains spaces — an unquoted assignment would run its second
         word as a command instead).
@@ -63,6 +64,7 @@ def main() -> int:
     print(f"ENV_LAB={shlex.quote(str(env.lab_path))}")
     print(f"ENV_STORAGE={shlex.quote(str(env.storage_path))}")
     print(f"ENV_MODEL_DIR={shlex.quote(str(env.model_dir))}")
+    print(f"ENV_VCENTER_VERSION={shlex.quote(env.vcenter_version)}")
     return 0
 
 
