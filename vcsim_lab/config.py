@@ -497,10 +497,13 @@ ENVIRONMENTS_DIR = "environments"
 
 # vcsim inventory flags (env.yaml `vcsim:` map, key -> CLI flag). All
 # optional — omitted keys take these defaults, which match the original
-# lab's start flags. `-vm 0` is NOT here: the lab always builds the VMs
+# lab's start flags. `version` is the one key that is not a flag: it is
+# the vCenter version the environment reports, stamped into its saved
+# model (vcsim v0.56.2 has no flag for it — see vcsim_lab.model). `-vm 0` is NOT here: the lab always builds the VMs
 # itself, so every environment starts with zero stock VMs.
 VCSIM_FLAG_DEFAULTS: dict[str, str | int] = {
     "api_version": "8.0.3",
+    "version": "8.0.3",
     "datacenters": 1,
     "clusters": 1,
     "hosts": 3,
@@ -538,8 +541,8 @@ class Environment:
     description: str = ""
     port: int = 8989
     # vcsim inventory flags (env.yaml `vcsim:` map merged over
-    # VCSIM_FLAG_DEFAULTS): api_version, datacenters, clusters, hosts,
-    # standalone_hosts, datastores, pods, portgroups, nsx, pools.
+    # VCSIM_FLAG_DEFAULTS): api_version, version, datacenters, clusters,
+    # hosts, standalone_hosts, datastores, pods, portgroups, nsx, pools.
     vcsim: dict = field(default_factory=dict)
     # environments/<name> and the project root (parent of environments/).
     directory: Path = Path(".")
@@ -561,6 +564,12 @@ class Environment:
     def model_dir(self) -> Path:
         """Where this environment's saved vcsim model lives (model/<name>/)."""
         return self.root / "model" / self.name
+
+    @property
+    def vcenter_version(self) -> str:
+        """The vCenter version this environment reports (env.yaml
+        ``vcsim.version``), stamped into its saved model."""
+        return str(self.vcsim["version"])
 
     def vcsim_args(self) -> list[str]:
         """The vcsim CLI flags for this environment's inventory shape
@@ -637,6 +646,12 @@ def _load_env_yaml(path: Path) -> Environment:
         if key == "api_version":
             if not isinstance(value, str) or not value:
                 raise ConfigError(f"{path}: vcsim.api_version must be a non-empty string")
+            vcsim[key] = value
+        elif key == "version":
+            if not isinstance(value, str) or not re.fullmatch(r"\d+\.\d+\.\d+", value):
+                raise ConfigError(
+                    f"{path}: vcsim.version must be a vCenter version like \"8.0.3\", got {value!r}"
+                )
             vcsim[key] = value
         else:
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:

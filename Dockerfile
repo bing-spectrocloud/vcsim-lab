@@ -1,8 +1,15 @@
 # vcsim-lab — vcsim plus the lab in one container.
 #
 # Base is python:3.12-slim (NOT vmware/vcsim — that image is too minimal
-# to add Python to). The vcsim binary is downloaded from the govmomi
-# releases the same way tools/start-vcsim-binary.sh does.
+# to add Python to). The vcsim and govc binaries are downloaded from the
+# govmomi releases the same way tools/start-vcsim-binary.sh and
+# tools/save-model.sh do.
+#
+# The build also builds every environment's lab once and saves it to
+# model/<env> (tools/build-models.sh): the container then starts each
+# vcsim with -load instead of rebuilding the lab on every boot, and the
+# saved model reports the env.yaml vcsim.version (vcsim itself always
+# reports 6.5.0).
 #
 # Build:  docker build -t vcsim-lab .
 # Run:    docker run -p 8000:8000 vcsim-lab
@@ -30,9 +37,13 @@ RUN apt-get update \
     && curl -fsSL -o /tmp/vcsim.tar.gz \
          "https://github.com/vmware/govmomi/releases/download/${VCSIM_VERSION}/vcsim_Linux_${ARCH}.tar.gz" \
     && tar -C /usr/local/bin -xzf /tmp/vcsim.tar.gz vcsim \
-    && rm /tmp/vcsim.tar.gz \
-    && chmod +x /usr/local/bin/vcsim \
-    && test -x /usr/local/bin/vcsim
+    && curl -fsSL -o /tmp/govc.tar.gz \
+         "https://github.com/vmware/govmomi/releases/download/${VCSIM_VERSION}/govc_Linux_${ARCH}.tar.gz" \
+    && tar -C /usr/local/bin -xzf /tmp/govc.tar.gz govc \
+    && rm /tmp/vcsim.tar.gz /tmp/govc.tar.gz \
+    && chmod +x /usr/local/bin/vcsim /usr/local/bin/govc \
+    && test -x /usr/local/bin/vcsim \
+    && test -x /usr/local/bin/govc
 
 WORKDIR /app
 
@@ -42,8 +53,13 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-# The entrypoint runs vcsim + the lab build (see docker-entrypoint.sh).
+# The entrypoint runs vcsim + the lab (see docker-entrypoint.sh).
 RUN chmod +x /app/docker-entrypoint.sh
+
+# Build every environment's lab and save it to model/<env>, from
+# env.yaml + vms.yaml (.dockerignore keeps any local model/ out of the
+# build context, so the models always match this commit's config).
+RUN bash tools/build-models.sh
 
 # Documentary only: Render ignores EXPOSE and injects $PORT, which the
 # entrypoint honours (default 8000 when $PORT is unset). The API
